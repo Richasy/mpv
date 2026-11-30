@@ -546,6 +546,7 @@ typedef enum mpv_dash_failure_origin {
     MPV_DASH_ORIGIN_CONSUMER_WINDOW = 8,
     MPV_DASH_ORIGIN_INVALID_PARTIAL_RANGE = 9,
     MPV_DASH_ORIGIN_BODY_LENGTH = 10,
+    MPV_DASH_ORIGIN_HTTP_SERVER_STATUS = 11,
 } mpv_dash_failure_origin;
 
 typedef struct mpv_dash_failure_detail {

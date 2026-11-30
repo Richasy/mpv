@@ -41,6 +41,7 @@ AUTH, RISK, HTTP_STATUS, HTTP_RANGE, TRANSPORT = 3, 4, 5, 6, 7
 ORIGIN_NONE, ORIGIN_OTHER, ORIGIN_MALFORMED, ORIGIN_DUPLICATE, \
     ORIGIN_INTERIM, ORIGIN_REDIRECT, ORIGIN_LENGTH, ORIGIN_OFFSET, \
     ORIGIN_WINDOW, ORIGIN_PARTIAL, ORIGIN_BODY_LENGTH = range(11)
+ORIGIN_HTTP_SERVER_STATUS = 11
 VIDEO, AUDIO = 1, 2
 FILE_LOADED, END_FILE, LOG_MESSAGE = 8, 7, 2
 SEEK_EVENT, PLAYBACK_RESTART, DOUBLE = 20, 21, 5
@@ -505,7 +506,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.send_header("Transfer-Encoding", "chunked")
                 if role in self.server.content_length_conflict_roles:
                     self.send_header("Transfer-Encoding", "chunked")
-            elif code in (200, 401, 403, 404, 412, 416):
+            elif code in (200, 401, 403, 404, 412, 416) or 500 <= code <= 599:
                 self.send_header("Content-Length", "64")
             else:
                 self.send_header("Content-Type", f"{role}/mp4")
@@ -576,7 +577,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         f"{len(body):X}\r\n".encode() + body + b"\r\n0\r\n\r\n")
                 else:
                     self.wfile.write(body)
-            elif code in (200, 401, 403, 404, 412, 416):
+            elif code in (200, 401, 403, 404, 412, 416) or 500 <= code <= 599:
                 self.server.error_headers.set()
                 if self.server.release_error_body.wait(10):
                     self.wfile.write(bytes(64))
@@ -1985,7 +1986,8 @@ def test_late_status(mpv, server, role, code, failure):
         assert detail.http_status == code
         assert detail.response_count == (
             state.video_responses if role == "video" else state.audio_responses)
-        assert detail.origin == (ORIGIN_OFFSET if code == 200 else ORIGIN_OTHER)
+        assert detail.origin == (ORIGIN_HTTP_SERVER_STATUS if 500 <= code <= 599
+                                 else ORIGIN_OFFSET if code == 200 else ORIGIN_OTHER)
         assert (state.video_http_status if role == "video" else
                 state.audio_http_status) == code
         assert len(server.requests_for(role)) > before
@@ -2354,6 +2356,7 @@ def main():
                 for role, code, failure in (
                     ("video", 412, RISK), ("audio", 412, RISK),
                     ("video", 401, AUTH), ("audio", 403, AUTH),
+                    ("video", 503, HTTP_STATUS), ("audio", 502, HTTP_STATUS),
                     ("video", 200, HTTP_RANGE), ("audio", 200, HTTP_RANGE),
                 ):
                     with serve(tracks) as server:
@@ -2570,6 +2573,7 @@ def main():
                 ("video", 412, RISK), ("audio", 412, RISK),
                 ("audio", 403, AUTH),
                 ("audio", 200, HTTP_RANGE),
+                ("video", 503, HTTP_STATUS),
                 ("video", 200, HTTP_RANGE),
             ):
                 print(f"[dash] late {role} {code}", flush=True)

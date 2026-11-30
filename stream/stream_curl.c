@@ -1274,23 +1274,9 @@ static size_t dash_header_callback(struct priv *p, struct bstr line, size_t byte
         p->dash_interim_headers = false;
         p->dash_status_seen = true;
         p->dash_ordinary_response = status != 206;
-        mpv_dash_source_failure failure = MPV_DASH_FAILURE_NONE;
-        mpv_dash_failure_origin origin = MPV_DASH_ORIGIN_OTHER;
-        if (status == 401 || status == 403)
-            failure = MPV_DASH_FAILURE_HTTP_AUTH;
-        else if (status == 412)
-            failure = MPV_DASH_FAILURE_HTTP_RISK;
-        else if (status >= 300 && status < 400) {
-            failure = MPV_DASH_FAILURE_HTTP_STATUS;
-            origin = MPV_DASH_ORIGIN_REDIRECT;
-        } else if (p->dash_ordinary_response &&
-                   (p->request_start || p->start_offset)) {
-            failure = MPV_DASH_FAILURE_HTTP_RANGE;
-            origin = MPV_DASH_ORIGIN_NONZERO_OFFSET;
-        } else if (status == 416 && p->request_end) {
-            failure = MPV_DASH_FAILURE_HTTP_RANGE;
-            origin = MPV_DASH_ORIGIN_CONSUMER_WINDOW;
-        }
+        mpv_dash_failure_origin origin;
+        mpv_dash_source_failure failure = mp_dash_curl_status(status,
+            p->request_start || p->start_offset, p->request_end != 0, &origin);
         mp_dash_source_response(p->global, p->dash_kind, status, failure, origin);
         return failure == MPV_DASH_FAILURE_NONE ? bytes : 0;
     }

@@ -56,6 +56,7 @@
 #include "player/dash_source.h"
 #include "stream_dash_lavf.h"
 #include "dash_http.h"
+#include "dash_io_budget.h"
 #include "dash_recovery.h"
 
 enum curl_proto {
@@ -96,6 +97,9 @@ struct curl_opts {
     double connect_timeout;
     int64_t buffer_size;
     int64_t max_request_size;
+    int dash_request_limit;
+    int64_t dash_byte_limit;
+    int dash_time_limit;
 };
 
 // Older lavf has a bug with nested IO cleanup, so don't enable curl by default.
@@ -135,6 +139,9 @@ const struct m_sub_options curl_conf = {
             M_RANGE(2 * CURL_MAX_WRITE_SIZE, M_MAX_MEM_BYTES)},
         {"max-request-size", OPT_BYTE_SIZE(max_request_size),
             M_RANGE(0, M_MAX_MEM_BYTES)},
+        {"dash-request-limit", OPT_INT(dash_request_limit), M_RANGE(0, 1000000)},
+        {"dash-byte-limit", OPT_BYTE_SIZE(dash_byte_limit), M_RANGE(0, M_MAX_MEM_BYTES)},
+        {"dash-time-limit", OPT_INT(dash_time_limit), M_RANGE(0, 86400)},
         {0}
     },
     .defaults = &(const struct curl_opts) {
@@ -186,6 +193,7 @@ struct curl_ctx {
     bool exit;
     struct priv *retries;
     uint64_t next_request_id;
+    struct mp_dash_io_budget dash_budget;
 
     // Set when libcurl cannot be used anymore.
     const char *error;
@@ -825,6 +833,18 @@ static void dash_test_record_continuation(struct priv *p, bool added)
 
 // Curl callbacks
 
+static bool has_dash_budget(struct priv *p)
+{
+    return p->dash_kind && (p->opts->dash_request_limit || p->opts->dash_byte_limit ||
+                            p->opts->dash_time_limit);
+}
+
+static void fail_dash_budget(struct priv *p)
+{
+    mp_dash_source_fail_with_origin(p->global, p->dash_kind, MPV_DASH_FAILURE_TRANSPORT,
+                                    MPV_DASH_ORIGIN_OTHER);
+}
+
 static bool is_http_success(long resp)
 {
     return resp >= 200 && resp < 300;
@@ -889,6 +909,12 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
         return CURL_WRITEFUNC_PAUSE;
     }
 
+    if (has_dash_budget(p) && !mp_dash_io_take(&p->ctx->dash_budget, bytes,
+                                               p->opts->dash_byte_limit)) {
+        mp_mutex_unlock(&p->mtx);
+        fail_dash_budget(p);
+        return CURL_WRITEFUNC_ERROR;
+    }
     mp_icy_process(p->icy, ptr, bytes, ring_write, p);
 
     p->paused = false;
@@ -909,6 +935,11 @@ static int xferinfo_callback(void *userdata, curl_off_t dl_total, curl_off_t dl_
                              curl_off_t ul_total, curl_off_t ul_now)
 {
     struct priv *p = userdata;
+    if (has_dash_budget(p) && !mp_dash_io_time_ok(&p->ctx->dash_budget, mp_time_ns(),
+                                                  p->opts->dash_time_limit)) {
+        fail_dash_budget(p);
+        return 1;
+    }
     // Leave room inside the existing consumer deadline for a bounded retry.
     // Initial open and a body stalled behind backpressure keep their existing
     // timeout rules. The consumer deadline is never reset here.
@@ -1602,6 +1633,12 @@ static void start_request(struct priv *p)
         return;
     if (finish_pending_recovery(p))
         return;
+    if (has_dash_budget(p) && !mp_dash_io_admit(&p->ctx->dash_budget, mp_time_ns(),
+        p->opts->dash_request_limit, p->opts->dash_byte_limit, p->opts->dash_time_limit)) {
+        fail_dash_budget(p);
+        finish_dash_terminal(p);
+        return;
+    }
     CURLMcode mres = curl_multi_add_handle(p->ctx->multi, p->curl);
     if (mres != CURLM_OK) {
         if (p->recovery_pending) {

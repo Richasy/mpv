@@ -31,6 +31,7 @@ struct dash_lavf {
     int status, interim_count, requests;
     bool interim, final_seen, headers_ok, length_known, seekable, finished;
     bool redirecting, redirect_location_seen, redirect_followed;
+    bool proxy_connect_pending, proxy_connect_active;
     uint64_t diagnostic_stream;
     bool recovery_reported;
     char *range, *length, *encoding, *accept_ranges, *transfer_encoding;
@@ -80,6 +81,12 @@ static int fail(struct dash_lavf *p, mpv_dash_source_failure failure,
     return AVERROR(EIO);
 }
 
+static bool dash_lavf_https_proxy_connect(const struct dash_lavf *p)
+{
+    return p->config.http_proxy && !strncasecmp(p->config.http_proxy, "http://", 7) &&
+           !strncmp(p->config.url, "https://", 8);
+}
+
 static int admit(void *opaque)
 {
     struct dash_lavf *p = opaque;
@@ -96,6 +103,8 @@ static int admit(void *opaque)
         p->transfer_encoding = NULL;
         p->status = p->interim_count = 0;
         p->interim = p->final_seen = false;
+        p->proxy_connect_pending = dash_lavf_https_proxy_connect(p);
+        p->proxy_connect_active = false;
     }
     return 0;
 }
@@ -115,6 +124,29 @@ static int header(void *opaque, const char *line, size_t length)
     /* Observed auth/risk precedes a later caller stop, as in curl. */
     bool cancelled = mp_cancel_test(p->s->cancel);
     if (mp_dash_source_terminal(p->s->global)) return AVERROR_EXIT;
+    if (p->proxy_connect_pending) {
+        if (!p->proxy_connect_active) {
+            if (length < 5 || strncmp(line, "HTTP/", 5))
+                return fail(p, MPV_DASH_FAILURE_TRANSPORT, MPV_DASH_ORIGIN_OTHER);
+            const char *status = strchr(line, ' ');
+            if (!status || strlen(++status) < 3 || status[0] < '0' || status[0] > '9' ||
+                status[1] < '0' || status[1] > '9' || status[2] < '0' || status[2] > '9' ||
+                (status[3] && status[3] != ' '))
+                return fail(p, MPV_DASH_FAILURE_TRANSPORT, MPV_DASH_ORIGIN_OTHER);
+            int code = (status[0] - '0') * 100 + (status[1] - '0') * 10 + status[2] - '0';
+            if (code >= 200 && code < 300) {
+                p->proxy_connect_active = true;
+                return 0;
+            }
+            p->proxy_connect_pending = false;
+            return fail(p, MPV_DASH_FAILURE_TRANSPORT, MPV_DASH_ORIGIN_OTHER);
+        }
+        if (!length) {
+            p->proxy_connect_pending = false;
+            p->proxy_connect_active = false;
+        }
+        return 0;
+    }
     if (length >= 5 && !strncmp(line, "HTTP/", 5)) {
         const char *status = strchr(line, ' ');
         if (!status || strlen(++status) < 3 || status[0] < '0' || status[0] > '9' ||
@@ -221,13 +253,17 @@ static int open_at(struct dash_lavf *p, uint64_t offset)
     p->status = p->interim_count = p->requests = 0;
     p->interim = p->final_seen = p->headers_ok = p->length_known = p->finished = false;
     p->redirecting = p->redirect_location_seen = p->redirect_followed = false;
+    p->proxy_connect_pending = dash_lavf_https_proxy_connect(p);
+    p->proxy_connect_active = false;
     begin_io(p);
+    bool has_proxy = p->config.http_proxy && p->config.http_proxy[0];
     const char *whitelist =
         (!p->config.allow_loopback_http || !strncmp(p->config.url, "https://", 8)) ?
-            "https,tcp,tls" : "http,https,tcp,tls";
+            (has_proxy ? "https,tcp,tls,httpproxy" : "https,tcp,tls") :
+            (has_proxy ? "http,https,tcp,tls,httpproxy" : "http,https,tcp,tls");
     AVDictionary *options = NULL;
     av_dict_set(&options, "protocol_whitelist", whitelist, 0);
-    av_dict_set(&options, "http_proxy", "", 0);
+    av_dict_set(&options, "http_proxy", has_proxy ? p->config.http_proxy : "", 0);
     av_dict_set(&options, "user_agent", p->config.user_agent, 0);
     av_dict_set(&options, "referer", p->config.referer, 0);
     av_dict_set(&options, "headers", "Accept-Encoding: identity\r\n", 0);

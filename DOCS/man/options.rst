@@ -6253,6 +6253,12 @@ sensitive request details.
     libcurl use its built-in default. The overall transfer timeout is
     controlled by ``--network-timeout``.
 
+``--curl-initial-timeout=<seconds>``
+    Optional upper bound in seconds for the initial stream open before response
+    headers arrive (default: 0, disabled; range 0-600). When non-zero, the
+    initial open deadline is intersected with ``--network-timeout`` without
+    shortening post-open read timeouts.
+
 ``--curl-buffer-size=<bytes>``
     Size of the per-stream producer-side ring buffer that decouples the
     network thread from the consumer (default: 4 MiB, minimum: 32 KiB).

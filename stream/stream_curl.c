@@ -94,6 +94,7 @@ struct curl_opts {
     bool respect_retry_after;
     double retry_delay_max;
     double connect_timeout;
+    double initial_timeout;
     int64_t buffer_size;
     int64_t max_request_size;
 };
@@ -131,6 +132,7 @@ const struct m_sub_options curl_conf = {
         {"respect-retry-after", OPT_BOOL(respect_retry_after)},
         {"retry-delay-max", OPT_DOUBLE(retry_delay_max), M_RANGE(0, 600)},
         {"connect-timeout", OPT_DOUBLE(connect_timeout), M_RANGE(0, 600)},
+        {"initial-timeout", OPT_DOUBLE(initial_timeout), M_RANGE(0, 600)},
         {"buffer-size", OPT_BYTE_SIZE(buffer_size),
             M_RANGE(2 * CURL_MAX_WRITE_SIZE, M_MAX_MEM_BYTES)},
         {"max-request-size", OPT_BYTE_SIZE(max_request_size),
@@ -148,6 +150,7 @@ const struct m_sub_options curl_conf = {
         .respect_retry_after = true,
         .retry_delay_max = 30,
         .connect_timeout = 30,
+        .initial_timeout = 0,
         .buffer_size = 4 << 20, // 4 MiB
         .max_request_size = 0,
     },
@@ -401,7 +404,10 @@ static void remove_retry(struct priv *p)
     while (*next) {
         if (*next == p) {
             if (p->recovery_pending) {
-                report_recovery(p, 2, MP_DASH_RECOVERY_ABORTED,
+                int reason = atomic_load_explicit(&p->dash_read_timed_out,
+                                                  memory_order_relaxed) ?
+                    MP_DASH_RECOVERY_DEADLINE : MP_DASH_RECOVERY_ABORTED;
+                report_recovery(p, 2, reason,
                     p->retry_deadline ?
                         MPMAX(p->retry_deadline - mp_time_ns(), 0) / 1000000 : -1);
                 p->recovery_pending = false;
@@ -2166,7 +2172,11 @@ static bool setup_curl(struct priv *p)
                 "https" : "https,http";
         SETOPT(CURLOPT_PROTOCOLS_STR, protos);
         SETOPT(CURLOPT_REDIR_PROTOCOLS_STR, protos);
-        SETOPT(CURLOPT_PROXY, "");
+        SETOPT(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+        SETOPT(CURLOPT_NOPROXY, "");
+        SETOPT(CURLOPT_PROXY,
+               (p->dash.http_proxy && p->dash.http_proxy[0]) ?
+                   p->dash.http_proxy : "");
         SETOPT(CURLOPT_FRESH_CONNECT, 1L);
         SETOPT(CURLOPT_FORBID_REUSE, 1L);
     }
@@ -2549,6 +2559,11 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
         mp_cancel_set_cb(s->cancel, on_cancel, p);
 
     int64_t deadline = stream_get_io_deadline(s);
+    if (p->opts->initial_timeout > 0) {
+        int64_t initial_deadline =
+            mp_time_ns_add(mp_time_ns(), p->opts->initial_timeout);
+        deadline = deadline ? MPMIN(deadline, initial_deadline) : initial_deadline;
+    }
     if (mp_prefetch_active(s->prefetch))
         deadline = deadline ? MPMIN(deadline, s->prefetch->deadline)
                             : s->prefetch->deadline;

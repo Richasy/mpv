@@ -36,6 +36,7 @@ struct mp_dash_source_state {
     char *audio_url;
     char *user_agent;
     char *referer;
+    char *http_proxy;
     bool allow_loopback_http;
     bool use_curl;
     bool tls_verify;
@@ -137,6 +138,41 @@ done:
     return result;
 }
 
+static bool safe_proxy_url(const char *url)
+{
+    if (!url || !url[0])
+        return true;
+    if (!safe_header_value(url, 2048) || strchr(url, '#') || strchr(url, '\\'))
+        return false;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (*p <= 0x20 || *p >= 0x7f || *p == '"' || *p == '<' ||
+            *p == '>' || *p == '{' || *p == '}' || *p == '|')
+            return false;
+    }
+
+    bool result = false;
+    CURLU *parsed = curl_url();
+    char *scheme = NULL, *host = NULL, *fragment = NULL;
+    if (!parsed ||
+        curl_url_set(parsed, CURLUPART_URL, url, CURLU_NON_SUPPORT_SCHEME) ||
+        curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) ||
+        curl_url_get(parsed, CURLUPART_HOST, &host, 0) ||
+        curl_url_get(parsed, CURLUPART_FRAGMENT, &fragment, 0) != CURLUE_NO_FRAGMENT)
+        goto done;
+
+    if (host[0] &&
+        (!strcmp(scheme, "http") || !strcmp(scheme, "https") ||
+         !strcmp(scheme, "socks4") || !strcmp(scheme, "socks4a") ||
+         !strcmp(scheme, "socks5") || !strcmp(scheme, "socks5h")))
+        result = true;
+done:
+    curl_free(fragment);
+    curl_free(host);
+    curl_free(scheme);
+    curl_url_cleanup(parsed);
+    return result;
+}
+
 static bool safe_codec(const char *codec)
 {
     if (!codec || !codec[0])
@@ -221,18 +257,26 @@ int mp_dash_source_begin(struct mpv_global *global, const mpv_dash_source *sourc
     bool use_curl = mp_curl_enabled(global);
     struct mp_network_opts *network = mp_get_config_group(NULL, global, &mp_network_conf);
     bool tls_verify = network->tls_verify;
+    char *http_proxy = (network->http_proxy && network->http_proxy[0])
+        ? talloc_strdup(NULL, network->http_proxy) : NULL;
     talloc_free(network);
+    if (http_proxy && !safe_proxy_url(http_proxy)) {
+        talloc_free(http_proxy);
+        return MPV_ERROR_INVALID_PARAMETER;
+    }
     struct mp_dash_source_state *state = global->dash_source;
     struct vo_display_surface_frame_snapshot previous =
         vo_display_surface_last_frame(state->mpctx->display_surface);
     mp_mutex_lock(&state->lock);
     if (state->status.generation) {
         mp_mutex_unlock(&state->lock);
+        talloc_free(http_proxy);
         return MPV_ERROR_UNSUPPORTED;
     }
     uint64_t generation = allocate_generation();
     if (!generation) {
         mp_mutex_unlock(&state->lock);
+        talloc_free(http_proxy);
         return MPV_ERROR_UNSUPPORTED;
     }
     state->video_url = talloc_strdup(state, source->video.url);
@@ -240,6 +284,7 @@ int mp_dash_source_begin(struct mpv_global *global, const mpv_dash_source *sourc
         ? NULL : talloc_strdup(state, source->audio.url);
     state->user_agent = talloc_strdup(state, source->user_agent);
     state->referer = talloc_strdup(state, source->referer);
+    state->http_proxy = talloc_steal(state, http_proxy);
     state->allow_loopback_http =
         !!(source->flags & MPV_DASH_SOURCE_ALLOW_LOOPBACK_HTTP);
     state->baseline_present_serial = previous.serial;
@@ -711,6 +756,8 @@ bool mp_dash_source_get_track(struct mpv_global *global, const char *alias,
     if (ok) {
         config->user_agent = talloc_strdup(parent, state->user_agent);
         config->referer = talloc_strdup(parent, state->referer);
+        config->http_proxy = state->http_proxy
+            ? talloc_strdup(parent, state->http_proxy) : NULL;
         config->allow_loopback_http = state->allow_loopback_http;
         config->tls_verify = state->tls_verify;
     }

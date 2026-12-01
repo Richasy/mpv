@@ -65,7 +65,7 @@ reconstruction. Its HTTP observer admits exactly one response and explicitly
 sets FFmpeg `reconnect=0`; interrupted operations fail closed. Explicit completed
 range progression is not error recovery.
 
-## Standard HTTP redirects
+## Standard HTTP redirects and explicit proxy
 
 Both typed DASH transports (`stream_curl` and `stream_dash_lavf`) follow
 standard HTTP redirects (`301`, `302`, `303`, `307`, `308`) natively via
@@ -74,6 +74,19 @@ default `max_redirects`, bounded by the existing protocol whitelist
 (`https` unless loopback HTTP is enabled on an `http://` source). Terminal
 `401`/`403`/`412` header latching, opaque `effective_url`, and zero URL
 logging remain unchanged across redirects.
+
+Typed DASH never inherits ambient `http_proxy`/`https_proxy`/`all_proxy`
+environment variables. When the host explicitly configures a valid `http-proxy`
+option (`http`, `https`, `socks4`, `socks4a`, `socks5`, or `socks5h`) before
+`mpv_dash_source_load`, that proxy value is frozen per source generation and
+used by both tracks (`CURLOPT_SUPPRESS_CONNECT_HEADERS=1` keeps proxy `CONNECT`
+headers out of the origin status validator; `stream_dash_lavf` adds `httpproxy`
+to its protocol whitelist without widening target URL schemes). Invalid explicit
+proxy values are rejected with `MPV_ERROR_INVALID_PARAMETER` before network I/O,
+and the proxy string is never logged. `--curl-initial-timeout` optionally bounds
+only the initial pre-header open deadline (intersected with `--network-timeout`)
+so a dead primary host fails fast enough for consumer backup-host failover while
+keeping the full `--network-timeout` for post-open reads.
 
 ### Private-safe warning grammar
 

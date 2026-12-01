@@ -24,6 +24,7 @@ struct mp_dash_track_config {
     char *url;
     char *user_agent;
     char *referer;
+    char *http_proxy;
     bool allow_loopback_http;
     bool tls_verify;
 };

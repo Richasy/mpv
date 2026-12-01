@@ -226,6 +226,8 @@ struct priv {
     bool dash_status_seen;
     bool dash_interim_headers;
     unsigned dash_interim_count;
+    bool dash_redirect_headers;
+    int dash_redirect_status;
     bool dash_ordinary_response;
     bool dash_headers_ok;
     bool dash_validated_range;
@@ -459,7 +461,8 @@ static bool dash_waiting_for_continuation_headers(struct priv *p)
         p->seekable && p->content_size > 0 && p->request_start > 0 &&
         p->request_start < (uint64_t)p->content_size &&
         (!p->request_end || p->request_start < p->request_end) &&
-        !p->dash_status_seen && !p->dash_headers_ok && !p->request_received;
+        !p->dash_status_seen && !p->dash_redirect_headers &&
+        !p->dash_headers_ok && !p->request_received;
 }
 
 static bool dash_read_deadline_expired(struct priv *p)
@@ -1285,19 +1288,26 @@ static size_t dash_header_callback(struct priv *p, struct bstr line, size_t byte
         if (aborted && status != 401 && status != 403 && status != 412)
             return 0;
         if (status >= 100 && status < 200 && !p->dash_status_seen &&
-            p->dash_interim_count++ < 8)
+            !p->dash_redirect_headers && p->dash_interim_count++ < 8)
         {
             p->dash_interim_headers = true;
             return bytes;
         }
-        if (p->dash_status_seen || status < 200) {
+        if (p->dash_status_seen || p->dash_redirect_headers || status < 200) {
             mp_dash_source_fail_with_origin(p->global, p->dash_kind,
                 MPV_DASH_FAILURE_HTTP_STATUS,
-                p->dash_status_seen ? MPV_DASH_ORIGIN_DUPLICATE_STATUS :
-                                      MPV_DASH_ORIGIN_INTERIM_LIMIT);
+                (p->dash_status_seen || p->dash_redirect_headers) ?
+                    MPV_DASH_ORIGIN_DUPLICATE_STATUS :
+                    MPV_DASH_ORIGIN_INTERIM_LIMIT);
             return 0;
         }
         p->dash_interim_headers = false;
+        if (mp_dash_http_redirect_status(status)) {
+            p->dash_redirect_headers = true;
+            p->dash_redirect_status = status;
+            return bytes;
+        }
+        p->dash_redirect_status = 0;
         p->dash_status_seen = true;
         p->dash_ordinary_response = status != 206;
         mpv_dash_source_failure failure = MPV_DASH_FAILURE_NONE;
@@ -1326,6 +1336,21 @@ static size_t dash_header_callback(struct priv *p, struct bstr line, size_t byte
         return bytes;
     if (p->dash_interim_headers) {
         p->dash_interim_headers = false;
+        return bytes;
+    }
+    if (p->dash_redirect_headers) {
+        p->dash_redirect_headers = false;
+        p->dash_interim_count = 0;
+        const char *location = header_value(p->curl, "Location");
+        if (!location || !location[0]) {
+            mp_dash_source_response(p->global, p->dash_kind,
+                p->dash_redirect_status, MPV_DASH_FAILURE_HTTP_STATUS,
+                MPV_DASH_ORIGIN_REDIRECT);
+            return 0;
+        }
+        mp_dash_source_response(p->global, p->dash_kind,
+            p->dash_redirect_status, MPV_DASH_FAILURE_NONE,
+            MPV_DASH_ORIGIN_NONE);
         return bytes;
     }
     int64_t total = -1;
@@ -1672,6 +1697,8 @@ static void start_request(struct priv *p)
         p->dash_status_seen = false;
         p->dash_interim_headers = false;
         p->dash_interim_count = 0;
+        p->dash_redirect_headers = false;
+        p->dash_redirect_status = 0;
         p->dash_ordinary_response = false;
         p->dash_headers_ok = false;
         p->dash_header_timed_out = false;
@@ -1788,8 +1815,8 @@ static bool recover_dash_request(struct priv *p, CURLcode code)
                                      MP_DASH_RECOVERY_BODY;
     bool safe = false;
     if (phase == MP_DASH_RECOVERY_INITIAL)
-        safe = !p->dash_status_seen && !p->dash_headers_ok &&
-               !p->reply_rejected && !p->request_received;
+        safe = !p->dash_status_seen && !p->dash_redirect_headers &&
+               !p->dash_headers_ok && !p->reply_rejected && !p->request_received;
     else if (phase == MP_DASH_RECOVERY_HEADER)
         safe = dash_waiting_for_continuation_headers(p);
     struct curl_header *transfer = NULL;
@@ -1922,9 +1949,16 @@ static void on_done(struct priv *p, CURLcode code)
     }
     if (!p->probed) {
         // Connection died before any headers arrived.
-        if (p->dash_kind && !aborted && !mp_dash_source_terminal(p->global))
-            mp_dash_source_fail_transfer(p->global, MPV_DASH_FAILURE_TRANSPORT,
-                MPV_DASH_ORIGIN_OTHER, diagnostic);
+        if (p->dash_kind && !aborted && !mp_dash_source_terminal(p->global)) {
+            bool redirect_err = p->dash_redirect_status != 0 &&
+                                (code == CURLE_TOO_MANY_REDIRECTS ||
+                                 code == CURLE_UNSUPPORTED_PROTOCOL);
+            mp_dash_source_fail_transfer(p->global,
+                redirect_err ? MPV_DASH_FAILURE_HTTP_STATUS :
+                               MPV_DASH_FAILURE_TRANSPORT,
+                redirect_err ? MPV_DASH_ORIGIN_REDIRECT :
+                               MPV_DASH_ORIGIN_OTHER, diagnostic);
+        }
         if (code != CURLE_OK && !aborted && !p->dash_kind)
             log_curl_error(p, "error", code);
         mp_mutex_lock(&p->mtx);
@@ -1940,13 +1974,19 @@ static void on_done(struct priv *p, CURLcode code)
           p->request_received != p->dash_response_length) ||
          mp_dash_source_terminal(p->global)))
     {
-        if (!aborted && !mp_dash_source_terminal(p->global))
+        if (!aborted && !mp_dash_source_terminal(p->global)) {
+            bool redirect_err = p->dash_redirect_status != 0 &&
+                                (code == CURLE_TOO_MANY_REDIRECTS ||
+                                 code == CURLE_UNSUPPORTED_PROTOCOL);
             mp_dash_source_fail_transfer(p->global,
-                MPV_DASH_FAILURE_TRANSPORT,
-                p->dash_response_length_known &&
+                redirect_err ? MPV_DASH_FAILURE_HTTP_STATUS :
+                               MPV_DASH_FAILURE_TRANSPORT,
+                redirect_err ? MPV_DASH_ORIGIN_REDIRECT :
+                (p->dash_response_length_known &&
                     p->request_received != p->dash_response_length ?
-                    MPV_DASH_ORIGIN_BODY_LENGTH : MPV_DASH_ORIGIN_OTHER,
+                    MPV_DASH_ORIGIN_BODY_LENGTH : MPV_DASH_ORIGIN_OTHER),
                 diagnostic);
+        }
         mp_mutex_lock(&p->mtx);
         p->head = p->tail = p->count = 0;
         p->stream_error = true;
@@ -2116,13 +2156,16 @@ static bool setup_curl(struct priv *p)
 
     bool identity = p->dash_kind || p->start_offset > 0 || p->request_end > 0;
     SETOPT(CURLOPT_ACCEPT_ENCODING, identity ? "identity" : "");
-    SETOPT(CURLOPT_FOLLOWLOCATION, p->dash_kind ? 0L : 1L);
-    SETOPT(CURLOPT_MAXREDIRS, p->dash_kind ? 0L : (long)p->opts->max_redirects);
+    SETOPT(CURLOPT_FOLLOWLOCATION, 1L);
+    SETOPT(CURLOPT_MAXREDIRS, (long)p->opts->max_redirects);
     if (p->s->prefetch)
         SETOPT(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
     if (p->dash_kind) {
-        SETOPT(CURLOPT_PROTOCOLS_STR,
-               p->dash.allow_loopback_http ? "https,http" : "https");
+        const char *protos =
+            (!p->dash.allow_loopback_http || !strncmp(p->url, "https://", 8)) ?
+                "https" : "https,http";
+        SETOPT(CURLOPT_PROTOCOLS_STR, protos);
+        SETOPT(CURLOPT_REDIR_PROTOCOLS_STR, protos);
         SETOPT(CURLOPT_PROXY, "");
         SETOPT(CURLOPT_FRESH_CONNECT, 1L);
         SETOPT(CURLOPT_FORBID_REUSE, 1L);

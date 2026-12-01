@@ -222,8 +222,11 @@ with os.add_dll_directory(str(runtime)):
                 run('status-'+role+'-'+str(code),
                     lambda mpv,s,role=role,failure=failure: suite.test_failure(mpv,s,role,failure),
                     lambda s,role=role,code=code: (setattr(s,'deny',role),setattr(s,'deny_code',code)))
-            run('no-redirect', lambda mpv,s: suite.test_failure(mpv,s,'video',suite.HTTP_STATUS,
+            run('redirect-disallowed-protocol', lambda mpv,s: suite.test_failure(mpv,s,'video',suite.HTTP_STATUS,
                 expected_origin=suite.ORIGIN_REDIRECT), lambda s: setattr(s,'redirect','video'))
+            run('redirect-allowed', lambda mpv,s: (suite.test_playback(mpv,s),
+                (_ for _ in ()).throw(AssertionError('no redirect hit')) if s.redirect_hits < 2 else None),
+                lambda s: s.redirect_target_roles.update(('video','audio')))
             run('bad-range', lambda mpv,s: suite.test_failure(mpv,s,'video',suite.HTTP_RANGE,
                 expected_origin=suite.ORIGIN_PARTIAL),lambda s:setattr(s,'bad_range','video'))
             run('early-hints',suite.test_playback,lambda s:s.early_hints_roles.update(('video','audio')))

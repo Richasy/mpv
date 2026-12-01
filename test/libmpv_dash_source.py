@@ -321,6 +321,9 @@ class Server(http.server.ThreadingHTTPServer):
         self.release_followup_headers = threading.Event()
         self.release_followup_headers.set()
         self.redirect = None
+        self.redirect_code = 302
+        self.redirect_location = None
+        self.redirect_target_roles = set()
         self.bad_range = None
         self.deny = None
         self.deny_code = 412
@@ -401,7 +404,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        role = path.removeprefix("/")
+        redirected_media = False
+        if path.startswith("/redirect-media/"):
+            role = path.removeprefix("/redirect-media/")
+            redirected_media = True
+            with self.server.lock:
+                self.server.redirect_hits += 1
+        else:
+            role = path.removeprefix("/")
         if role not in self.server.tracks:
             self.send_error(404)
             return
@@ -435,8 +445,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
 
         media_candidate = False
-        if self.server.redirect == role:
-            code = 302
+        if not redirected_media and (
+            self.server.redirect == role or role in self.server.redirect_target_roles
+        ):
+            code = self.server.redirect_code
         elif self.server.deny == role:
             code = self.server.deny_code
         elif self.server.arm_failure == role and start > 0:
@@ -478,11 +490,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if role in self.server.duplicate_final_roles:
                 self.send_response_only(code)
             self.send_response(code)
-            if code == 302:
-                self.send_header(
-                    "Location",
-                    f"http://127.0.0.1:{self.server.server_port}/redirect-target",
-                )
+            if 300 <= code < 400:
+                scheme = "https" if self.server.secure else "http"
+                if role in self.server.redirect_target_roles:
+                    location = (
+                        f"{scheme}://127.0.0.1:{self.server.server_port}"
+                        f"/redirect-media/{role}?rtoken=secret-dash-redirect-99"
+                    )
+                elif self.server.redirect_location is not None:
+                    location = self.server.redirect_location
+                else:
+                    location = "file:///C:/Windows/win.ini"
+                if location is not False:
+                    self.send_header("Location", location)
                 self.send_header("Content-Length", "0")
             elif media_candidate:
                 body = self.server.full_body_payloads.get(role, data)
@@ -2582,12 +2602,17 @@ def main():
                     server.deny_code = 416
                     test_failure(mpv, server, role, (1, 2, 8, 9, TRANSPORT),
                                  expected_http=416)
-            print("[dash] no redirect", flush=True)
+            print("[dash] disallowed redirect protocol rejected", flush=True)
             with serve(tracks) as server:
                 server.redirect = "video"
                 test_failure(mpv, server, "video", HTTP_STATUS,
                              expected_origin=ORIGIN_REDIRECT)
                 assert server.redirect_hits == 0
+            print("[dash] standard redirect allowed", flush=True)
+            with serve(tracks) as server:
+                server.redirect_target_roles.update(("video", "audio"))
+                test_playback(mpv, server)
+                assert server.redirect_hits >= 2
             for role, code, failure in (
                 ("video", 412, RISK), ("audio", 412, RISK),
                 ("audio", 403, AUTH),

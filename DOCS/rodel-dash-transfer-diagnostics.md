@@ -65,6 +65,16 @@ reconstruction. Its HTTP observer admits exactly one response and explicitly
 sets FFmpeg `reconnect=0`; interrupted operations fail closed. Explicit completed
 range progression is not error recovery.
 
+## Standard HTTP redirects
+
+Both typed DASH transports (`stream_curl` and `stream_dash_lavf`) follow
+standard HTTP redirects (`301`, `302`, `303`, `307`, `308`) natively via
+libcurl (`CURLOPT_FOLLOWLOCATION=1`, `--curl-max-redirects`) and FFmpeg's
+default `max_redirects`, bounded by the existing protocol whitelist
+(`https` unless loopback HTTP is enabled on an `http://` source). Terminal
+`401`/`403`/`412` header latching, opaque `effective_url`, and zero URL
+logging remain unchanged across redirects.
+
 ### Private-safe warning grammar
 
 The curl module emits exactly:

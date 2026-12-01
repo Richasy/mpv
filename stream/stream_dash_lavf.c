@@ -30,6 +30,7 @@ struct dash_lavf {
     uint64_t offset, start, expected, received;
     int status, interim_count, requests;
     bool interim, final_seen, headers_ok, length_known, seekable, finished;
+    bool redirecting, redirect_location_seen, redirect_followed;
     uint64_t diagnostic_stream;
     bool recovery_reported;
     char *range, *length, *encoding, *accept_ranges, *transfer_encoding;
@@ -83,7 +84,19 @@ static int admit(void *opaque)
 {
     struct dash_lavf *p = opaque;
     if (interrupt(p)) return AVERROR_EXIT;
-    if (p->requests++) return AVERROR(EIO);
+    if (p->requests++) {
+        if (!p->redirecting) return AVERROR(EIO);
+        p->redirecting = false;
+        p->redirect_location_seen = false;
+        p->redirect_followed = true;
+        talloc_free(p->range); talloc_free(p->length);
+        talloc_free(p->encoding); talloc_free(p->accept_ranges);
+        talloc_free(p->transfer_encoding);
+        p->range = p->length = p->encoding = p->accept_ranges = NULL;
+        p->transfer_encoding = NULL;
+        p->status = p->interim_count = 0;
+        p->interim = p->final_seen = false;
+    }
     return 0;
 }
 
@@ -121,6 +134,13 @@ static int header(void *opaque, const char *line, size_t length)
         mpv_dash_failure_origin origin = MPV_DASH_ORIGIN_OTHER;
         if (code == 401 || code == 403) failure = MPV_DASH_FAILURE_HTTP_AUTH;
         else if (code == 412) failure = MPV_DASH_FAILURE_HTTP_RISK;
+        else if (mp_dash_http_redirect_status(code)) {
+            p->redirecting = true;
+            p->redirect_location_seen = false;
+            mp_dash_source_response(p->s->global, p->kind, code,
+                                    MPV_DASH_FAILURE_NONE, MPV_DASH_ORIGIN_NONE);
+            return 0;
+        }
         else if (code >= 300 && code < 400) { failure = MPV_DASH_FAILURE_HTTP_STATUS; origin = MPV_DASH_ORIGIN_REDIRECT; }
         else if (code != 206 && p->start) { failure = MPV_DASH_FAILURE_HTTP_RANGE; origin = MPV_DASH_ORIGIN_NONZERO_OFFSET; }
         mp_dash_source_response(p->s->global, p->kind, code, failure, origin);
@@ -135,6 +155,12 @@ static int header(void *opaque, const char *line, size_t length)
         const char *value = strchr(line, ':');
         if (!value) return fail(p, MPV_DASH_FAILURE_HTTP_STATUS, MPV_DASH_ORIGIN_MALFORMED_STATUS);
         size_t name = value++ - line;
+        if (p->redirecting) {
+            if (name == 8 && !strncasecmp(line, "Location", 8) &&
+                bstr_strip(bstr0(value)).len > 0)
+                p->redirect_location_seen = true;
+            return 0;
+        }
         if (name == 13 && !strncasecmp(line, "Content-Range", name)) return header_value(p, &p->range, value);
         if (name == 14 && !strncasecmp(line, "Content-Length", name)) return header_value(p, &p->length, value);
         if (name == 16 && !strncasecmp(line, "Content-Encoding", name)) return header_value(p, &p->encoding, value);
@@ -143,6 +169,11 @@ static int header(void *opaque, const char *line, size_t length)
         return 0;
     }
     if (!p->final_seen) return fail(p, MPV_DASH_FAILURE_HTTP_STATUS, MPV_DASH_ORIGIN_MALFORMED_STATUS);
+    if (p->redirecting) {
+        if (!p->redirect_location_seen)
+            return fail(p, MPV_DASH_FAILURE_HTTP_STATUS, MPV_DASH_ORIGIN_REDIRECT);
+        return 0;
+    }
     uint64_t declared = 0;
     if (p->length) {
         const char *at = p->length;
@@ -189,15 +220,18 @@ static int open_at(struct dash_lavf *p, uint64_t offset)
     p->start = p->offset = offset; p->received = p->expected = 0;
     p->status = p->interim_count = p->requests = 0;
     p->interim = p->final_seen = p->headers_ok = p->length_known = p->finished = false;
+    p->redirecting = p->redirect_location_seen = p->redirect_followed = false;
     begin_io(p);
+    const char *whitelist =
+        (!p->config.allow_loopback_http || !strncmp(p->config.url, "https://", 8)) ?
+            "https,tcp,tls" : "http,https,tcp,tls";
     AVDictionary *options = NULL;
-    av_dict_set(&options, "protocol_whitelist", p->config.allow_loopback_http ? "http,https,tcp,tls" : "https,tcp,tls", 0);
+    av_dict_set(&options, "protocol_whitelist", whitelist, 0);
     av_dict_set(&options, "http_proxy", "", 0);
     av_dict_set(&options, "user_agent", p->config.user_agent, 0);
     av_dict_set(&options, "referer", p->config.referer, 0);
     av_dict_set(&options, "headers", "Accept-Encoding: identity\r\n", 0);
     av_dict_set(&options, "tls_verify", p->config.tls_verify ? "1" : "0", 0);
-    av_dict_set(&options, "max_redirects", "0", 0);
     av_dict_set(&options, "reconnect", "0", 0);
     av_dict_set(&options, "multiple_requests", "0", 0);
     av_dict_set(&options, "seekable", "1", 0);
@@ -209,7 +243,11 @@ static int open_at(struct dash_lavf *p, uint64_t offset)
     av_dict_free(&options);
     if (result < 0 || !p->headers_ok || stopped(p)) {
         close_io(p);
-        fail(p, MPV_DASH_FAILURE_TRANSPORT, MPV_DASH_ORIGIN_OTHER);
+        bool redirect_err = p->redirecting ||
+            (p->redirect_followed && !p->final_seen && result == AVERROR(EINVAL));
+        fail(p,
+             redirect_err ? MPV_DASH_FAILURE_HTTP_STATUS : MPV_DASH_FAILURE_TRANSPORT,
+             redirect_err ? MPV_DASH_ORIGIN_REDIRECT : MPV_DASH_ORIGIN_OTHER);
         return result < 0 ? result : AVERROR(EIO);
     }
     p->s->seekable = p->seekable;

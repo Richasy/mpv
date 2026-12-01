@@ -5,6 +5,12 @@
 #include <limits.h>
 #include <string.h>
 
+static inline bool mp_dash_http_redirect_status(int status)
+{
+    return status == 301 || status == 302 || status == 303 ||
+           status == 307 || status == 308;
+}
+
 static inline bool mp_dash_http_number(const char **at, uint64_t *value)
 {
     const char *p = *at;

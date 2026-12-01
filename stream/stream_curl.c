@@ -1809,8 +1809,11 @@ static bool recover_dash_request(struct priv *p, CURLcode code)
             curl_easy_header(p->curl, "Transfer-Encoding", 0,
                              CURLH_HEADER, -1, &transfer) == CURLHE_MISSING;
     if (safe && phase == MP_DASH_RECOVERY_BODY &&
-        p->request_received >= 1024 * 1024)
+        p->request_received >= 1024 * 1024) {
         p->retry_count = 0;
+        p->retry_deadline = 0;
+        p->recovery_episode_active = false;
+    }
 
     int64_t now = mp_time_ns();
     if (!p->recovery_episode_active) {

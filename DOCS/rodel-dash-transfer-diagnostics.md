@@ -46,8 +46,11 @@ requires previously validated range coordinates. Body retries require a known,
 incomplete identity response, no Transfer-Encoding, and a strictly interior
 accepted-byte offset. Every new response passes existing status/range/total/length
 validation again. Accepted ring bytes are retained. At least 1 MiB accepted in
-one response replenishes consecutive retries; tiny failures never accumulate
-progress credit. This does not replenish the recovery episode's absolute deadline.
+one response closes the completed prior recovery episode and replenishes both
+consecutive retries and the episode deadline so a later independent interruption
+on a long unbounded range request starts a fresh bounded episode (still
+intersected with any active consumer read deadline); tiny failures below 1 MiB
+never accumulate progress credit or extend the monotonic episode deadline.
 
 `curl-max-retries` (default 5, zero disabled) bounds consecutive attempts.
 Backoff is 0, 100, 300, 700, 1500, then at most 3100 ms, capped by
@@ -73,8 +76,9 @@ DASH recovery: stream=%llu track=%d phase=%d action=%d reason=%d curl=%d attempt
 No URL, offset, TLS text, identifier or header value is included. Track is 1 video
 or 2 audio. Stream is the nonzero per-core curl request-sequence identifier at
 recovery episode entry, unchanged across its retries. A later episode following
-a completed response/seek captures the new request ID. It is a correlation key,
-not a content identity. The unsupported lavf event uses its separate monotonic
+a completed response, seek, or validated >= 1 MiB body continuation captures the
+new request ID. It is a correlation key, not a content identity. The unsupported
+lavf event uses its separate monotonic
 stream-open sequence in the high-bit namespace, and its normal stream log module.
 Phase: 1 initial, 2 continuation headers, 3 partial body.
 Action: 1 scheduled admission, 2 stop, 3 actual curl-multi admission after stop/

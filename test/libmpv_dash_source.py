@@ -330,6 +330,8 @@ class Server(http.server.ThreadingHTTPServer):
         self.disconnect_attempts = 0
         self.disconnect_bytes = 32768
         self.disconnect_min_payload = 0
+        self.disconnect_pace_seconds = 0.0
+        self.disconnect_pace_after_first = False
         self.disconnections = []
         self.wrong_total_role = None
         self.arm_code = 412
@@ -538,8 +540,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 (media_candidate or code == 206)):
                 payload = body if media_candidate else data[start:end + 1]
                 cut = min(self.server.disconnect_bytes, max(0, len(payload) - 1))
-                self.wfile.write(payload[:cut])
-                self.wfile.flush()
+                chunk = payload[:cut]
+                pace = self.server.disconnect_pace_seconds
+                if pace > 0 and cut > 0 and (
+                    not self.server.disconnect_pace_after_first or
+                    len(self.server.disconnections) > 0
+                ):
+                    steps = 12
+                    step = max(1, cut // steps)
+                    sent = 0
+                    for _ in range(steps):
+                        nxt = min(cut, sent + step)
+                        if nxt > sent:
+                            self.wfile.write(chunk[sent:nxt])
+                            self.wfile.flush()
+                            sent = nxt
+                        time.sleep(pace / steps)
+                    if sent < cut:
+                        self.wfile.write(chunk[sent:cut])
+                        self.wfile.flush()
+                else:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
                 self.server.disconnections.append((start, cut))
                 return
             if code == 206:

@@ -38,7 +38,7 @@ log() { echo -e "${GREEN}[BUILD]${NC} $1"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 err() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 
-readonly DEFAULT_FFMPEG_COMMIT=541631ce0472aa71ca114ddca7dad8a8edf27bbc
+readonly DEFAULT_FFMPEG_COMMIT=5d113d28eb444f9f23611bd6261e5522b634ab21
 readonly DAVS2_COMMIT=21d64c8f8e36af71fc7a488cd6f789c86cdd1200
 readonly UAVS3D_COMMIT=0e20d2c291853f196c68922a264bcd8471d75b68
 readonly AVS_PATCH_COMMIT=6788d317a3a67c44f799d02c4ff83f95d6b10165

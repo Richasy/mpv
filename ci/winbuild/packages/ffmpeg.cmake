@@ -1,6 +1,16 @@
+set(ffmpeg_git_repo "https://github.com/Richasy/FFmpeg.git")
+if(DEFINED ENV{FFMPEG_REPO} AND NOT "$ENV{FFMPEG_REPO}" STREQUAL "")
+    set(ffmpeg_git_repo "$ENV{FFMPEG_REPO}")
+endif()
+
 set(ffmpeg_git_tag master)
 if(DEFINED ENV{FFMPEG_COMMIT} AND NOT "$ENV{FFMPEG_COMMIT}" STREQUAL "")
     set(ffmpeg_git_tag "$ENV{FFMPEG_COMMIT}")
+endif()
+
+set(ffmpeg_git_clone_flags "--sparse --filter=tree:0")
+if(ffmpeg_git_repo MATCHES "^file://")
+    set(ffmpeg_git_clone_flags "--sparse")
 endif()
 
 ExternalProject_Add(ffmpeg
@@ -40,10 +50,10 @@ ExternalProject_Add(ffmpeg
         rubberband
         openal-soft
         whisper
-    GIT_REPOSITORY https://github.com/Richasy/FFmpeg.git
+    GIT_REPOSITORY ${ffmpeg_git_repo}
     GIT_TAG "${ffmpeg_git_tag}"
     SOURCE_DIR ${SOURCE_LOCATION}
-    GIT_CLONE_FLAGS "--sparse --filter=tree:0"
+    GIT_CLONE_FLAGS "${ffmpeg_git_clone_flags}"
     GIT_CLONE_POST_COMMAND "sparse-checkout set --no-cone /* !tests/ref/fate"
     UPDATE_COMMAND ""
     CONFIGURE_COMMAND ${EXEC} CONF=1 <SOURCE_DIR>/configure

@@ -450,4 +450,3 @@ if __name__ == "__main__":
                 raise SystemExit(proc.returncode)
     else:
         raise SystemExit("usage: libmpv_network_resilience.py <libmpv library>")
-

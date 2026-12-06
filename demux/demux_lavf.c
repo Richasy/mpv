@@ -1796,6 +1796,21 @@ static bool is_permanent_stream_error(int err)
     return false;
 }
 
+static bool is_permanent_stream_state(struct stream *stream, int err)
+{
+    if (is_permanent_stream_error(err))
+        return true;
+    if (!stream)
+        return false;
+    if (stream->broken)
+        return true;
+    if (stream->net_status.error_domain == STREAM_ERR_DOMAIN_HTTP ||
+        stream->net_status.error_domain == STREAM_ERR_DOMAIN_RANGE ||
+        stream->net_status.requires_reresolve)
+        return true;
+    return false;
+}
+
 static bool demux_lavf_read_packet(struct demuxer *demux,
                                    struct demux_packet **mp_pkt)
 {
@@ -1813,12 +1828,24 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
         return true;
     }
 
+    bool was_recovery = priv->stream && priv->stream->seek_recovery_pending;
+    if (was_recovery && priv->avfc && priv->avfc->pb) {
+        priv->avfc->pb->eof_reached = 0;
+        priv->avfc->pb->error = 0;
+        priv->retry_counter = 0;
+        priv->pending_stream_error = 0;
+    }
+
     AVPacket *pkt = av_packet_alloc();
     MP_HANDLE_OOM(pkt);
     int r = av_read_frame(priv->avfc, pkt);
     update_read_stats(demux);
     if (r < 0) {
         av_packet_free(&pkt);
+        bool unconsumed_recovery =
+            was_recovery && priv->stream && priv->stream->seek_recovery_pending;
+        if (unconsumed_recovery)
+            priv->stream->seek_recovery_pending = false;
         // ffmpeg's mov/mp4 demuxer (and others) collapse short reads from
         // an underlying transport error into a clean AVERROR_EOF. Look at
         // the underlying mpv stream's sticky error to recover the real
@@ -1834,6 +1861,11 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
             stream_err = priv->pending_stream_error;
         }
         if (r == AVERROR_EOF) {
+            if (unconsumed_recovery) {
+                priv->stream->eof = 1;
+                if (!stream_err)
+                    stream_err = AVERROR(EIO);
+            }
             if (stream_err) {
                 MP_ERR(demux, "EOF reported by libavformat is caused by "
                        "underlying stream error: %s.\n",
@@ -1852,7 +1884,8 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
         // (HTTP 4xx, server errors, ...). Without this the demuxer will
         // burn ~10 retries × per-protocol timeout while the user sees a
         // frozen UI for minutes before the EOF eventually fires.
-        if (is_permanent_stream_error(r) || is_permanent_stream_error(stream_err)) {
+        if (is_permanent_stream_error(r) ||
+            is_permanent_stream_state(priv->stream, stream_err)) {
             MP_ERR(demux, "...permanent stream error, treating as fatal.\n");
             demux->stream_error = true;
             priv->pending_stream_error = 0;

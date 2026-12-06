@@ -84,6 +84,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <libavutil/error.h>
 
 #include "cache_lru.h"
 
@@ -448,15 +449,11 @@ static bool cursor_reopen_owner(struct stream_lru_cache *c, struct stream *s,
                                 int64_t pos)
 {
     mp_assert(c->num_cursors == 1 && s->reconnect);
-    if (s->reconnect(s, pos) != STREAM_OK) {
+    if (stream_try_reconnect(s, pos) != STREAM_OK) {
         c->disabled = true;
-        s->broken = true;
-        if (!s->error)
-            s->error = -1;
         MP_WARN(c, "lru_cache: owner reopen failed at pos=%" PRId64 "\n", pos);
         return false;
     }
-    stream_lru_cache_finish_reconnect(c, pos);
     return true;
 }
 
@@ -821,8 +818,18 @@ static struct bucket_entry *fetch_at(struct stream_lru_cache *c,
 
         // Clean EOF. Accept it at or past the end of the file, and when the
         // size is unknown.
-        if (file_size <= 0 || pos >= file_size || reopened)
+        if (file_size <= 0 || pos >= file_size)
             return NULL;
+        if (reopened) {
+            // A second premature 0-byte read before the known end of file is a
+            // truncation/transport error, never a clean EOF.
+            if (!s->error && !mp_cancel_test(s->cancel)) {
+                s->error = AVERROR(EIO);
+                if (s->net_status.error_domain == STREAM_ERR_DOMAIN_NONE)
+                    s->net_status.error_domain = STREAM_ERR_DOMAIN_TRANSPORT;
+            }
+            return NULL;
+        }
 
         // No data before the known end of the file: the connection is dead,
         // typically a keep-alive socket the server closed after a drained
@@ -848,10 +855,10 @@ static struct bucket_entry *fetch_at(struct stream_lru_cache *c,
         }
         MP_VERBOSE(c, "lru_cache: connection 0 returned no data at pos=%"
                       PRId64 " before the end of the file; reopening\n", pos);
-        bool reconnected = s->reconnect(s, pos) == STREAM_OK;
+        bool reconnected = stream_try_reconnect(s, pos) == STREAM_OK;
         if (!reconnected && !mp_cancel_test(s->cancel) &&
             cursor_fallback(c, "reopen"))
-            reconnected = s->reconnect(s, pos) == STREAM_OK;
+            reconnected = stream_try_reconnect(s, pos) == STREAM_OK;
         if (!reconnected) {
             // The backend may be torn down now (stream_lavf priv == NULL).
             // Stop using the cache and refuse further access; recovery needs
@@ -867,7 +874,6 @@ static struct bucket_entry *fetch_at(struct stream_lru_cache *c,
                 s->error = -1;
             return NULL;
         }
-        c->backend_reconnects++;
         c->cursors[0].pos = pos;
     }
     return NULL;
@@ -1021,6 +1027,15 @@ void stream_lru_cache_finish_reconnect(struct stream_lru_cache *c, int64_t pos)
     c->cursors[0].pos = pos;
     c->restart_owner = false;
     c->backend_reconnects++;
+}
+
+void stream_lru_cache_reenable_after_reconnect(struct stream_lru_cache *c,
+                                               int64_t pos)
+{
+    if (!c)
+        return;
+    c->disabled = false;
+    stream_lru_cache_finish_reconnect(c, pos);
 }
 
 bool stream_lru_cache_is_disabled(struct stream_lru_cache *c)

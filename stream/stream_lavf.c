@@ -169,6 +169,56 @@ static const char *numeric_option(AVDictionary *dict, const char *name)
     return entry->value;
 }
 
+static void lavf_record_stream_error(stream_t *s, AVIOContext *avio, int err,
+                                     bool redirected)
+{
+    if (!err || mp_cancel_test(s->cancel))
+        return;
+    s->net_status.error_code = err;
+    s->net_status.redirected = redirected;
+    int64_t exact_http_code = 0;
+    if (avio &&
+        av_opt_get_int(avio, "http_code", AV_OPT_SEARCH_CHILDREN,
+                       &exact_http_code) >= 0 &&
+        exact_http_code >= 400 && exact_http_code < 600)
+    {
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_HTTP;
+        s->net_status.http_status = (int)exact_http_code;
+        return;
+    }
+    if (err == AVERROR_HTTP_FORBIDDEN) {
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_HTTP;
+        s->net_status.http_status = 403;
+    } else if (err == AVERROR_HTTP_NOT_FOUND) {
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_HTTP;
+        s->net_status.http_status = 404;
+    } else if (err == AVERROR_HTTP_UNAUTHORIZED) {
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_HTTP;
+        s->net_status.http_status = 401;
+    } else if (err == AVERROR_HTTP_BAD_REQUEST) {
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_HTTP;
+        s->net_status.http_status = 400;
+    } else if (err == AVERROR_HTTP_TOO_MANY_REQUESTS) {
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_HTTP;
+        s->net_status.http_status = 429;
+    } else if (err == AVERROR_HTTP_OTHER_4XX || err == AVERROR_HTTP_SERVER_ERROR) {
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_HTTP;
+        s->net_status.http_status = 0;
+    } else if (err == AVERROR(ETIMEDOUT)) {
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_TIMEOUT;
+        s->net_status.http_status = 0;
+    } else {
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_TRANSPORT;
+        s->net_status.http_status = 0;
+    }
+}
+
+static bool lavf_is_redirected(stream_t *s)
+{
+    return s->net_status.redirected ||
+        (s->effective_url && s->url && strcmp(s->effective_url, s->url) != 0);
+}
+
 static int fill_buffer(stream_t *s, void *buffer, int max_len)
 {
     struct lavf_priv *p = s->priv;
@@ -192,6 +242,8 @@ static int fill_buffer(stream_t *s, void *buffer, int max_len)
         } else {
             s->error = r < 0 && r != AVERROR_EOF ? r : 0;
         }
+        lavf_record_stream_error(
+            s, avio, s->error, lavf_is_redirected(s));
         return -1;
     }
     s->error = 0;
@@ -235,6 +287,7 @@ static int seek(stream_t *s, int64_t newpos)
         // because of the failed seek still surfaces it as an error rather
         // than as benign EOF.
         s->error = avio->error ? avio->error : AVERROR_EXTERNAL;
+        lavf_record_stream_error(s, avio, s->error, lavf_is_redirected(s));
         return 0;
     }
     s->error = 0;
@@ -286,12 +339,17 @@ static void close_f(stream_t *stream)
 static int reconnect_f(stream_t *stream, int64_t pos)
 {
     close_f(stream);
+    talloc_free(stream->priv);
+    stream->priv = NULL;
     stream->open_offset = pos;
     int res = open_f(stream);
     stream->open_offset = 0;
     if (res == STREAM_OK && pos > 0 && !stream->open_offset_ok &&
         (!stream->seek || seek(stream, pos) <= 0))
     {
+        close_f(stream);
+        talloc_free(stream->priv);
+        stream->priv = NULL;
         res = STREAM_ERROR;
     }
     if (res != STREAM_OK) {
@@ -711,6 +769,10 @@ static int open_f(stream_t *stream)
         if (err == AVERROR_PROTOCOL_NOT_FOUND)
             MP_ERR(stream, "Protocol not found. Make sure"
                    " FFmpeg is compiled with networking support.\n");
+        if (!mp_cancel_test(stream->cancel)) {
+            stream->error = err;
+            lavf_record_stream_error(stream, NULL, err, lavf_is_redirected(stream));
+        }
         goto out;
     }
 
@@ -733,8 +795,12 @@ static int open_f(stream_t *stream)
         }
         uint8_t *location = NULL;
         if (av_opt_get(avio, "location", AV_OPT_SEARCH_CHILDREN, &location) >= 0) {
-            if (*location)
+            if (*location) {
+                talloc_free(stream->effective_url);
                 stream->effective_url = talloc_strdup(stream, location);
+                stream->net_status.redirected =
+                    stream->url && strcmp(stream->effective_url, stream->url) != 0;
+            }
             av_free(location);
         }
     }

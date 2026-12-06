@@ -188,7 +188,10 @@ struct curl_ctx {
     CURLM *multi;
     bool exit;
     struct priv *retries;
+    struct priv *handles;
     uint64_t next_request_id;
+    int64_t last_network_changed_ns;
+    uint64_t network_epoch;
 
     // Set when libcurl cannot be used anymore.
     const char *error;
@@ -250,6 +253,12 @@ struct priv {
     uint64_t request_received; // bytes received in the current request
     uint64_t request_end;      // exclusive byte cap (0 = unbounded)
     int retry_count;           // consecutive failed attempts at request_start
+    int episode_retries;       // total transport retries in current episode
+    int tls_retries;           // consecutive TLS handshake retries
+    bool force_fresh_connect;  // bypass pooled connection on next request
+    bool in_stream_recovery;   // true when curl_open runs inside stream.c reopen loop
+    struct priv *handle_next;  // intrusive list in ctx->handles (curl thread only)
+    bool in_handles;
     bool active;               // handle is currently active in the multi
     bool finished;             // current request has reached EOF
     int64_t reply_end;         // inclusive end of the reply's byte range, -1 if none
@@ -292,6 +301,9 @@ struct priv {
     bool stream_eof;     // producer has delivered all data
     bool stream_error;   // unrecoverable error
     CURLcode error_code; // CURLcode behind stream_error (CURLE_OK if none)
+    int error_domain;    // enum stream_network_error_domain
+    int http_status;     // HTTP status behind stream_error (0 if none)
+    bool redirected;     // true if request followed >= 1 redirect
     atomic_bool aborted; // canceled by user (mp_cancel)
     atomic_bool dash_read_timed_out; // consumer's total deadline is exhausted
     atomic_int_fast64_t dash_read_deadline; // effective outstanding read wait
@@ -306,6 +318,7 @@ enum cmd_kind {
     CMD_REMOVE,
     CMD_SEEK,
     CMD_UNPAUSE,
+    CMD_NETWORK_CHANGED,
     CMD_EXIT,
 };
 
@@ -323,6 +336,119 @@ static bool dash_request_stopped(struct priv *p);
 static void report_recovery(struct priv *p, int action, int reason,
                             int64_t remaining);
 static void fail_dash_timeout(struct priv *p);
+static void start_request(struct priv *p);
+
+static void register_handle(struct priv *p)
+{
+    if (p->in_handles)
+        return;
+    p->handle_next = p->ctx->handles;
+    p->ctx->handles = p;
+    p->in_handles = true;
+}
+
+static void unregister_handle(struct priv *p)
+{
+    if (!p->in_handles)
+        return;
+    struct priv **next = &p->ctx->handles;
+    while (*next) {
+        if (*next == p) {
+            *next = p->handle_next;
+            p->handle_next = NULL;
+            p->in_handles = false;
+            return;
+        }
+        next = &(*next)->handle_next;
+    }
+    p->in_handles = false;
+}
+
+static void curl_ctx_apply_network_changed(struct curl_ctx *ctx, bool force)
+{
+    if (!ctx || !ctx->multi)
+        return;
+    int64_t now = mp_time_ns();
+    if (!force && ctx->last_network_changed_ns &&
+        now - ctx->last_network_changed_ns < MP_TIME_S_TO_NS(0.25))
+        return;
+    ctx->last_network_changed_ns = now;
+    ctx->network_epoch++;
+#if LIBCURL_VERSION_NUM >= 0x081000
+    CURLMcode mres = curl_multi_setopt(
+        ctx->multi,
+        CURLMOPT_NETWORK_CHANGED,
+        (long)(CURLMNWC_CLEAR_CONNS | CURLMNWC_CLEAR_DNS));
+    (void)mres;
+#endif
+    if (!force)
+        return;
+
+    // Explicit host network-change signal: force active non-paused HTTP handles
+    // off potentially blackholed TCP sockets (e.g. silent TUN/urltest switch)
+    // instead of waiting for the full socket timeout.
+    for (struct priv *p = ctx->handles; p; p = p->handle_next) {
+        if (p->dash_kind || p->scheme->proto != MP_CURL_PROTO_HTTP ||
+            atomic_load_explicit(&p->aborted, memory_order_relaxed))
+            continue;
+        p->force_fresh_connect = true;
+        mp_mutex_lock(&p->mtx);
+        bool is_paused = p->paused;
+        bool is_ended = p->stream_eof || p->stream_error;
+        mp_mutex_unlock(&p->mtx);
+        if (!p->active || is_paused || is_ended)
+            continue;
+        if (p->probed && !p->seekable)
+            continue;
+        curl_multi_remove_handle(ctx->multi, p->curl);
+        p->active = false;
+        if (p->probed && p->seekable) {
+            p->request_start += p->request_received;
+            p->request_received = 0;
+        }
+        MP_WARN(p, "network changed; restarting active HTTP transfer on fresh connection from %" PRIu64 "\n",
+                p->request_start);
+        start_request(p);
+    }
+}
+
+static int classify_curl_error_domain(CURLcode code)
+{
+    switch (code) {
+    case CURLE_OK:
+        return STREAM_ERR_DOMAIN_NONE;
+    case CURLE_OPERATION_TIMEDOUT:
+        return STREAM_ERR_DOMAIN_TIMEOUT;
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_PEER_FAILED_VERIFICATION:
+    case CURLE_SSL_ENGINE_NOTFOUND:
+    case CURLE_SSL_ENGINE_SETFAILED:
+    case CURLE_SSL_CERTPROBLEM:
+    case CURLE_SSL_CIPHER:
+    case CURLE_SSL_CACERT_BADFILE:
+    case CURLE_SSL_SHUTDOWN_FAILED:
+    case CURLE_SSL_CRL_BADFILE:
+    case CURLE_SSL_ISSUER_ERROR:
+        return STREAM_ERR_DOMAIN_TLS;
+    case CURLE_HTTP_RETURNED_ERROR:
+        return STREAM_ERR_DOMAIN_HTTP;
+    default:
+        return STREAM_ERR_DOMAIN_TRANSPORT;
+    }
+}
+
+static void record_http_failure(struct priv *p, long resp, int domain)
+{
+    long redirects = 0;
+    curl_easy_getinfo(p->curl, CURLINFO_REDIRECT_COUNT, &redirects);
+    mp_mutex_lock(&p->mtx);
+    p->error_domain = domain;
+    p->http_status = resp > 0 ? (int)resp : 0;
+    p->redirected = redirects > 0;
+    if (domain == STREAM_ERR_DOMAIN_HTTP && !p->error_code)
+        p->error_code = CURLE_HTTP_RETURNED_ERROR;
+    mp_mutex_unlock(&p->mtx);
+}
 
 static void defer_request(struct priv *p)
 {
@@ -502,10 +628,12 @@ static void run_cmd(void *arg)
     struct curl_ctx *ctx = c->ctx;
     switch (c->kind) {
     case CMD_ADD:
+        register_handle(c->p);
         MP_TRACE(c->p, "starting curl request at %" PRIu64 "\n", c->p->request_start);
         start_request(c->p);
         break;
     case CMD_REMOVE:
+        unregister_handle(c->p);
         if (c->p->retry_at)
             report_request(c->p, "retry_removed", -1);
         remove_retry(c->p);
@@ -544,17 +672,26 @@ static void run_cmd(void *arg)
         c->p->paused = false;
         c->p->stream_eof = false;
         c->p->stream_error = false;
+        c->p->error_code = CURLE_OK;
+        c->p->error_domain = STREAM_ERR_DOMAIN_NONE;
+        c->p->http_status = 0;
+        c->p->redirected = false;
         c->p->request_pending = false;
         mp_cond_broadcast(&c->p->cond);
         mp_mutex_unlock(&c->p->mtx);
         c->p->request_start = c->pos;
         c->p->request_received = 0;
         c->p->retry_count = 0;
+        c->p->episode_retries = 0;
+        c->p->tls_retries = 0;
         c->p->retry_deadline = 0;
         c->p->recovery_episode_active = false;
         c->p->recovery_pending = false;
         c->p->finished = false;
         start_request(c->p);
+        break;
+    case CMD_NETWORK_CHANGED:
+        curl_ctx_apply_network_changed(ctx, c->drop);
         break;
     case CMD_EXIT:
         ctx->exit = true;
@@ -698,6 +835,20 @@ void mp_curl_global_init(struct mpv_global *global)
     mp_cond_init(&ctx->test_cond);
 #endif
     mp_require(!mp_thread_create(&ctx->thread, curl_thread, ctx));
+}
+
+void mp_curl_notify_network_changed(struct mpv_global *global, bool force)
+{
+    if (!global || !global->curl)
+        return;
+    struct curl_ctx *ctx = global->curl;
+    if (atomic_load_explicit(&ctx->failed, memory_order_acquire))
+        return;
+    struct cmd *c = talloc_zero(NULL, struct cmd);
+    c->kind = CMD_NETWORK_CHANGED;
+    c->ctx = ctx;
+    c->drop = force;
+    mp_dispatch_enqueue_autofree(ctx->dispatch, run_cmd, c);
 }
 
 #ifdef MPV_DASH_TEST_HOOKS
@@ -915,6 +1066,10 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
 
     p->paused = false;
     p->request_received += bytes;
+    if (!p->dash_kind && bytes > 0) {
+        p->force_fresh_connect = false;
+        p->tls_retries = 0;
+    }
 
     mp_cond_broadcast(&p->cond);
     mp_mutex_unlock(&p->mtx);
@@ -1068,6 +1223,7 @@ static void check_http_reply(struct priv *p, long resp, int64_t range_start,
     }
     if (!is_http_success(resp)) {
         MP_ERR(p, "HTTP error %ld\n", resp);
+        record_http_failure(p, resp, STREAM_ERR_DOMAIN_HTTP);
         p->reply_rejected = true;
         return;
     }
@@ -1075,6 +1231,7 @@ static void check_http_reply(struct priv *p, long resp, int64_t range_start,
     if (start != p->request_start) {
         MP_ERR(p, "Server sent back unexpected reply with offset %" PRId64
                " (expected %" PRIu64 ")\n", start, p->request_start);
+        record_http_failure(p, resp, STREAM_ERR_DOMAIN_RANGE);
         p->reply_rejected = true;
     }
 }
@@ -1137,6 +1294,7 @@ static void on_http_header(struct priv *p, struct bstr line)
 
     if (!is_http_success(resp)) {
         MP_ERR(p, "HTTP error %ld\n", resp);
+        record_http_failure(p, resp, STREAM_ERR_DOMAIN_HTTP);
         p->reply_rejected = true;
         goto done;
     }
@@ -1145,6 +1303,7 @@ static void on_http_header(struct priv *p, struct bstr line)
     if (p->start_offset > 0 && range_start != p->start_offset) {
         MP_ERR(p, "Server ignored range request at offset %" PRId64 "\n",
                p->start_offset);
+        record_http_failure(p, resp, STREAM_ERR_DOMAIN_RANGE);
         p->reply_rejected = true;
         goto done;
     }
@@ -1526,6 +1685,12 @@ static bool is_recoverable_error(CURLcode code)
     case CURLE_GOT_NOTHING:
     case CURLE_COULDNT_CONNECT:
     case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_RESOLVE_PROXY:
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_SSL_SHUTDOWN_FAILED:
+#ifdef CURLE_PROXY
+    case CURLE_PROXY:
+#endif
     case CURLE_HTTP2:
     case CURLE_HTTP2_STREAM:
         return true;
@@ -1693,6 +1858,15 @@ static void start_request(struct priv *p)
         request_failed(p);
         return;
     }
+    if (!p->dash_kind && p->scheme->proto == MP_CURL_PROTO_HTTP) {
+        long fresh = (p->force_fresh_connect || !p->opts->http_keepalive) ? 1L : 0L;
+        curl_easy_setopt(p->curl, CURLOPT_FRESH_CONNECT, fresh);
+        curl_easy_setopt(p->curl, CURLOPT_FORBID_REUSE, fresh);
+        // Keep DNS cache short (5s normal, 0s on forced reconnect) so FakeIP
+        // proxies with rewrite_ttl=1 (e.g. Sing-Box) never pin stale 198.18.x.y IPs.
+        curl_easy_setopt(p->curl, CURLOPT_DNS_CACHE_TIMEOUT,
+                         p->force_fresh_connect ? 0L : 5L);
+    }
 
     p->request_received = 0;
     p->reply_end = -1;
@@ -1814,6 +1988,48 @@ static bool schedule_http_retry(struct priv *p)
     return true;
 }
 
+static bool schedule_transport_retry(struct priv *p, CURLcode code,
+                                     uint64_t received)
+{
+    int max_episode = MPMAX(p->opts->max_retries * 4, 12);
+    if (p->retry_count >= p->opts->max_retries || p->episode_retries >= max_episode)
+        return false;
+    if (code == CURLE_SSL_CONNECT_ERROR &&
+        p->tls_retries >= MPMIN(p->opts->max_retries, 3))
+        return false;
+
+    double delay = 0.0;
+    if (!received) {
+        if (p->retry_count == 0)
+            delay = 0.25;
+        else if (p->retry_count == 1)
+            delay = 0.75;
+        else
+            delay = MPMIN(ldexp(0.5, p->retry_count), p->opts->retry_delay_max);
+    }
+
+    int64_t now = mp_time_ns();
+    if (!p->retry_deadline && p->net_opts->timeout > 0)
+        p->retry_deadline = mp_time_ns_add(now, p->net_opts->timeout);
+    int64_t deadline = p->probed ? p->retry_deadline : p->open_deadline;
+    int64_t retry_at = mp_time_ns_add(now, delay);
+    if (deadline && retry_at >= deadline)
+        return false;
+
+    curl_ctx_apply_network_changed(p->ctx, false);
+    p->force_fresh_connect = true;
+    p->retry_count++;
+    p->episode_retries++;
+    if (code == CURLE_SSL_CONNECT_ERROR)
+        p->tls_retries++;
+    p->retry_at = retry_at;
+    p->retry_next = p->ctx->retries;
+    p->ctx->retries = p;
+    MP_WARN(p, "%s, retrying (#%d) in %.3f seconds from %" PRIu64 "\n",
+            curl_easy_strerror(code), p->retry_count, delay, p->request_start);
+    return true;
+}
+
 static bool recover_dash_request(struct priv *p, CURLcode code)
 {
     int phase = !p->probed ? MP_DASH_RECOVERY_INITIAL :
@@ -1926,6 +2142,7 @@ static void on_done(struct priv *p, CURLcode code)
         if (schedule_http_retry(p))
             return;
         MP_ERR(p, "HTTP error 429; retry count or wait budget exhausted.\n");
+        record_http_failure(p, 429, STREAM_ERR_DOMAIN_HTTP);
         mp_mutex_lock(&p->mtx);
         p->error_code = CURLE_HTTP_RETURNED_ERROR;
         mp_mutex_unlock(&p->mtx);
@@ -1955,6 +2172,13 @@ static void on_done(struct priv *p, CURLcode code)
     }
     if (!p->probed) {
         // Connection died before any headers arrived.
+        if (!p->dash_kind && !aborted && !p->reply_rejected &&
+            !mp_prefetch_active(p->s->prefetch) &&
+            !p->in_stream_recovery &&
+            is_recoverable_error(code) &&
+            p->retry_count < MPMIN(p->opts->max_retries, 2) &&
+            schedule_transport_retry(p, code, 0))
+            return;
         if (p->dash_kind && !aborted && !mp_dash_source_terminal(p->global)) {
             bool redirect_err = p->dash_redirect_status != 0 &&
                                 (code == CURLE_TOO_MANY_REDIRECTS ||
@@ -1967,7 +2191,14 @@ static void on_done(struct priv *p, CURLcode code)
         }
         if (code != CURLE_OK && !aborted && !p->dash_kind)
             log_curl_error(p, "error", code);
+        long redirects = 0;
+        curl_easy_getinfo(p->curl, CURLINFO_REDIRECT_COUNT, &redirects);
         mp_mutex_lock(&p->mtx);
+        if (!p->reply_rejected && code != CURLE_OK) {
+            p->error_code = code;
+            p->error_domain = classify_curl_error_domain(code);
+            p->redirected = redirects > 0;
+        }
         p->probed = true;
         mp_cond_broadcast(&p->cond);
         mp_mutex_unlock(&p->mtx);
@@ -2027,6 +2258,8 @@ static void on_done(struct priv *p, CURLcode code)
 
     if (code == CURLE_OK && !aborted) {
         p->retry_count = 0;
+        p->episode_retries = 0;
+        p->tls_retries = 0;
         p->retry_deadline = 0;
         p->recovery_episode_active = false;
 
@@ -2072,24 +2305,26 @@ static void on_done(struct priv *p, CURLcode code)
     bool recoverable = !aborted && p->seekable &&
                        !mp_prefetch_active(p->s->prefetch) &&
                        is_recoverable_error(code) &&
-                       p->retry_count < p->opts->max_retries;
-    if (recoverable) {
-        p->retry_count++;
-        MP_WARN(p, "%s, retrying (#%d) from %" PRIu64 "\n",
-                curl_easy_strerror(code), p->retry_count, p->request_start);
-        defer_request(p);
+                       schedule_transport_retry(p, code, received);
+    if (recoverable)
         return;
-    }
 
     if (!aborted)
         log_curl_error(p, "transfer failed", code);
 
 error:
-    mp_mutex_lock(&p->mtx);
-    p->stream_error = true;
-    p->error_code = code;
-    mp_cond_broadcast(&p->cond);
-    mp_mutex_unlock(&p->mtx);
+    {
+        long redirects = 0;
+        curl_easy_getinfo(p->curl, CURLINFO_REDIRECT_COUNT, &redirects);
+        mp_mutex_lock(&p->mtx);
+        p->stream_error = true;
+        p->error_code = code;
+        if (p->error_domain == STREAM_ERR_DOMAIN_NONE)
+            p->error_domain = classify_curl_error_domain(code);
+        p->redirected = p->redirected || redirects > 0;
+        mp_cond_broadcast(&p->cond);
+        mp_mutex_unlock(&p->mtx);
+    }
 }
 
 static void on_cancel(void *ctx)
@@ -2184,6 +2419,8 @@ static bool setup_curl(struct priv *p)
     if (info->features & CURL_VERSION_HSTS)
         SETOPT(CURLOPT_HSTS_CTRL, (long)CURLHSTS_ENABLE);
     SETOPT(CURLOPT_TCP_KEEPALIVE, 1L);
+    SETOPT(CURLOPT_TCP_KEEPIDLE, 20L);
+    SETOPT(CURLOPT_TCP_KEEPINTVL, 5L);
     SETOPT(CURLOPT_CONNECTTIMEOUT_MS, (long)(p->opts->connect_timeout * 1000));
     if (!p->dash_kind && p->scheme->proto == MP_CURL_PROTO_HTTP) {
         SETOPT(CURLOPT_FRESH_CONNECT, p->opts->http_keepalive ? 0L : 1L);
@@ -2283,7 +2520,7 @@ static void fail_dash_timeout(struct priv *p)
 static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
 {
     struct priv *p = s->priv;
-    if (max_len <= 0)
+    if (!p || max_len <= 0)
         return 0;
     if (p->dash_kind && mp_dash_source_terminal(p->global)) {
         s->error = mp_dash_source_failed(p->global) ? -1 : 0;
@@ -2349,6 +2586,9 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
 
     bool had_error = p->stream_error;
     CURLcode err_code = p->error_code;
+    int err_domain = p->error_domain;
+    int err_http_status = p->http_status;
+    bool err_redirected = p->redirected;
 
     bool unpause = p->paused && !p->stream_eof && !p->stream_error &&
                    p->buffer_size - p->count >= p->buffer_size / 2;
@@ -2380,6 +2620,12 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
     } else if (had_error &&
                !atomic_load_explicit(&p->aborted, memory_order_relaxed)) {
         s->error = err_code ? (int)err_code : -1;
+        s->net_status.error_domain = err_domain != STREAM_ERR_DOMAIN_NONE
+            ? err_domain
+            : classify_curl_error_domain(err_code);
+        s->net_status.error_code = (int)err_code;
+        s->net_status.http_status = err_http_status;
+        s->net_status.redirected = err_redirected;
     } else {
         s->error = 0;
     }
@@ -2399,7 +2645,7 @@ static bool curl_read_ready(struct stream *s)
 static int curl_seek(struct stream *s, int64_t pos)
 {
     struct priv *p = s->priv;
-    if (pos < 0 || (p->dash_kind && mp_dash_source_terminal(p->global)))
+    if (!p || pos < 0 || (p->dash_kind && mp_dash_source_terminal(p->global)))
         return 0;
     cmd_sync(p, CMD_SEEK, pos, true);
     return 1;
@@ -2410,6 +2656,8 @@ static int curl_reconnect(struct stream *s, int64_t pos);
 static int64_t curl_get_size(struct stream *s)
 {
     struct priv *p = s->priv;
+    if (!p)
+        return -1;
     mp_mutex_lock(&p->mtx);
     int64_t size = p->content_size;
     mp_mutex_unlock(&p->mtx);
@@ -2419,6 +2667,8 @@ static int64_t curl_get_size(struct stream *s)
 static int curl_control(struct stream *s, int cmd, void *arg)
 {
     struct priv *p = s->priv;
+    if (!p)
+        return STREAM_UNSUPPORTED;
     switch (cmd) {
     case STREAM_CTRL_GET_METADATA: {
         mp_mutex_lock(&p->mtx);
@@ -2555,6 +2805,9 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
 
     if (!setup_curl(p))
         return STREAM_ERROR;
+    p->in_stream_recovery = s->net_status.recovery_episode > 0;
+    if (!p->dash_kind && p->in_stream_recovery)
+        p->force_fresh_connect = true;
     if (s->cancel)
         mp_cancel_set_cb(s->cancel, on_cancel, p);
 
@@ -2587,11 +2840,19 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     }
     bool initial_ok = p->initial_probe_ok;
     bool initial_seekable = p->initial_probe_seekable;
+    CURLcode open_err_code = p->error_code;
+    int open_err_domain = p->error_domain;
+    int open_http_status = p->http_status;
+    bool open_redirected = p->redirected;
     mp_mutex_unlock(&p->mtx);
 
     if (timed_out) {
         cmd_sync(p, CMD_REMOVE, 0, false);
         fail_dash_timeout(p);
+        s->error = CURLE_OPERATION_TIMEDOUT;
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_TIMEOUT;
+        s->net_status.error_code = CURLE_OPERATION_TIMEDOUT;
+        s->net_status.http_status = 0;
         MP_WARN(s, "Network open exhausted its timeout budget.\n");
         return STREAM_ERROR;
     }
@@ -2600,7 +2861,18 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
         return STREAM_NO_MATCH;
     if (!initial_ok || atomic_load(&p->aborted) ||
         (p->dash_kind && mp_dash_source_terminal(p->global)))
+    {
+        if (!atomic_load(&p->aborted)) {
+            s->error = open_err_code ? (int)open_err_code : -1;
+            s->net_status.error_domain = open_err_domain != STREAM_ERR_DOMAIN_NONE
+                ? open_err_domain
+                : classify_curl_error_domain(open_err_code);
+            s->net_status.error_code = (int)open_err_code;
+            s->net_status.http_status = open_http_status;
+            s->net_status.redirected = open_redirected;
+        }
         return STREAM_ERROR;
+    }
 
     if (p->dash_kind) {
         mp_dash_source_transport_started(s->global, p->dash_kind, true);
@@ -2665,8 +2937,15 @@ static int curl_reconnect(struct stream *s, int64_t pos)
     curl_close(s);
     talloc_free(s->priv);
     s->priv = NULL;
+    mp_curl_notify_network_changed(s->global, true);
     struct stream_open_args args = {.open_offset = pos};
-    return curl_open(s, &args);
+    int res = curl_open(s, &args);
+    if (res != STREAM_OK) {
+        curl_close(s);
+        talloc_free(s->priv);
+        s->priv = NULL;
+    }
+    return res;
 }
 
 static bool curl_has_proto(bstr scheme)

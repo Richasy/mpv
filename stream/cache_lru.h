@@ -129,6 +129,10 @@ void stream_lru_cache_prepare_reconnect(struct stream_lru_cache *c);
 // Record the byte position guaranteed by a successful backend reconnect.
 void stream_lru_cache_finish_reconnect(struct stream_lru_cache *c, int64_t pos);
 
+// Re-enable the cache after a broken stream was successfully reconnected.
+void stream_lru_cache_reenable_after_reconnect(struct stream_lru_cache *c,
+                                               int64_t pos);
+
 // Returns true if the cache has self-disabled due to repeated backend
 // failures. In that case the caller should fall back to direct backend reads.
 bool stream_lru_cache_is_disabled(struct stream_lru_cache *c);

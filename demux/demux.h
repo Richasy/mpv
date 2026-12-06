@@ -46,6 +46,15 @@ struct demux_reader_state {
     bool eof, underrun, idle;
     bool bof_cached, eof_cached;
     bool stream_error; // true if any read hit a fatal stream-level error
+    int network_recovery_state;
+    int network_recovery_attempt;
+    uint64_t network_recovery_episode;
+    int network_error_domain;
+    int network_error_code;
+    int network_http_status;
+    bool network_redirected;
+    bool network_requires_reresolve;
+    int64_t network_last_progress_ns;
     struct demux_ctrl_ts_info ts_info;
     struct demux_ctrl_ts_info ts_per_stream[STREAM_TYPE_COUNT];
     int64_t total_bytes;
@@ -358,6 +367,7 @@ void demux_start_prefetch(struct demuxer *demuxer);
 void demux_adopt_prefetch(struct demuxer *demuxer);
 void demux_drive_nav(struct demuxer *demuxer);
 void demux_nav_refresh(struct demuxer *demuxer);
+void demux_notify_network_changed(struct demuxer *demuxer);
 void demux_set_stream_absent(struct demuxer *demuxer, struct sh_stream *sh,
                              bool absent);
 void demux_set_stream_group(struct demuxer *demuxer,

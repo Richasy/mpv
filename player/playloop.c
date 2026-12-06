@@ -927,6 +927,18 @@ static void handle_update_cache(struct MPContext *mpctx)
     if (s.eof && !busy)
         prefetch_next(mpctx);
 
+    if (mpctx->last_stream_error != s.stream_error ||
+        mpctx->last_net_recovery_state != s.network_recovery_state ||
+        mpctx->last_net_recovery_attempt != s.network_recovery_attempt ||
+        mpctx->last_net_recovery_episode != s.network_recovery_episode)
+    {
+        mpctx->last_stream_error = s.stream_error;
+        mpctx->last_net_recovery_state = s.network_recovery_state;
+        mpctx->last_net_recovery_attempt = s.network_recovery_attempt;
+        mpctx->last_net_recovery_episode = s.network_recovery_episode;
+        force_update = true;
+    }
+
     if (force_update) {
         mpctx->cache_update_pts = mpctx->playback_pts;
         mp_notify(mpctx, MP_EVENT_CACHE_UPDATE, NULL);

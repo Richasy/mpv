@@ -55,6 +55,9 @@
 #include "input/keycodes.h"
 #include "sub/osd_state.h"
 #include "stream/stream.h"
+#if HAVE_LIBCURL
+#include "stream/stream_curl.h"
+#endif
 #include "demux/demux.h"
 #include "demux/stheader.h"
 #include "common/playlist.h"
@@ -1999,6 +2002,29 @@ static int mp_property_demuxer_cache_idle(void *ctx, struct m_property *prop,
     return m_property_bool_ro(action, arg, s.idle);
 }
 
+static const char *network_recovery_state_name(int state)
+{
+    switch (state) {
+    case STREAM_RECOVERY_RECOVERING:      return "recovering";
+    case STREAM_RECOVERY_NEEDS_RERESOLVE: return "needs-reresolve";
+    case STREAM_RECOVERY_EXHAUSTED:       return "exhausted";
+    default:                              return "healthy";
+    }
+}
+
+static const char *network_error_domain_name(int domain)
+{
+    switch (domain) {
+    case STREAM_ERR_DOMAIN_TRANSPORT: return "transport";
+    case STREAM_ERR_DOMAIN_TLS:       return "tls";
+    case STREAM_ERR_DOMAIN_HTTP:      return "http";
+    case STREAM_ERR_DOMAIN_TIMEOUT:   return "timeout";
+    case STREAM_ERR_DOMAIN_RANGE:     return "range";
+    case STREAM_ERR_DOMAIN_CANCELLED: return "cancelled";
+    default:                          return "none";
+    }
+}
+
 static int mp_property_demuxer_cache_state(void *ctx, struct m_property *prop,
                                            int action, void *arg)
 {
@@ -2031,6 +2057,23 @@ static int mp_property_demuxer_cache_state(void *ctx, struct m_property *prop,
     node_map_add_flag(r, "eof", s.eof);
     node_map_add_flag(r, "underrun", s.underrun);
     node_map_add_flag(r, "idle", s.idle);
+    node_map_add_flag(r, "stream-error", s.stream_error);
+    node_map_add_string(r, "network-recovery-state",
+                        network_recovery_state_name(s.network_recovery_state));
+    node_map_add_int64(r, "network-recovery-attempt", s.network_recovery_attempt);
+    node_map_add_int64(r, "network-recovery-episode",
+                       (int64_t)s.network_recovery_episode);
+    node_map_add_string(r, "network-error-domain",
+                        network_error_domain_name(s.network_error_domain));
+    node_map_add_int64(r, "network-error-code", s.network_error_code);
+    node_map_add_int64(r, "network-http-status", s.network_http_status);
+    node_map_add_flag(r, "network-redirected", s.network_redirected);
+    node_map_add_flag(r, "network-requires-reresolve",
+                      s.network_requires_reresolve);
+    int64_t last_progress_age_ms = s.network_last_progress_ns > 0
+        ? MPMAX((mp_time_ns() - s.network_last_progress_ns) / 1000000, 0)
+        : -1;
+    node_map_add_int64(r, "network-last-progress-age-ms", last_progress_age_ms);
     node_map_add_int64(r, "total-bytes", s.total_bytes);
     node_map_add_int64(r, "fw-bytes", s.fw_bytes);
     if (s.file_cache_bytes >= 0)
@@ -7054,6 +7097,17 @@ static void cmd_prefetch_cancel(void *p)
     mp_cancel_prefetch(cmd->mpctx);
 }
 
+static void cmd_stream_network_changed(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+#if HAVE_LIBCURL
+    mp_curl_notify_network_changed(mpctx->global, true);
+#endif
+    if (mpctx->demuxer)
+        demux_notify_network_changed(mpctx->demuxer);
+}
+
 static void cmd_loadfile(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
@@ -8152,6 +8206,7 @@ const struct mp_cmd_def mp_cmds[] = {
     { "rodel-paused-refresh", cmd_rodel_paused_refresh,
         { {"request-id", OPT_INT64(v.i64)},
           {"saved-position", OPT_DOUBLE(v.d)} } },
+    { "stream-network-changed", cmd_stream_network_changed, },
 
     { "seek", cmd_seek,
         {

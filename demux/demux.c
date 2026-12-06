@@ -210,6 +210,7 @@ struct demux_internal {
     bool eof;                   // whether we're in EOF state
     bool stream_error;          // sticky: set when demuxer reports a stream-level
                                 // I/O error (e.g. HTTP 4xx). Cleared on seek/flush.
+    struct stream_network_status net_status;
     double min_secs;
     double hyst_secs;           // stop reading till there's hyst_secs remaining
     size_t hyst_bytes;          // stop reading till there's hyst_bytes remaining
@@ -249,6 +250,7 @@ struct demux_internal {
 
     bool tracks_switched;       // thread needs to inform demuxer of this
     bool nav_refresh;           // thread needs to call desc->nav_refresh
+    bool network_changed;       // thread needs to notify stream of network change
 
     atomic_bool seeking;        // there's a seek queued; read unlocked
                                 // by demux_read_interrupted()
@@ -1326,6 +1328,37 @@ void demux_nav_refresh(struct demuxer *demuxer)
     mp_mutex_unlock(&in->lock);
 }
 
+void demux_notify_network_changed(struct demuxer *demuxer)
+{
+    if (!demuxer)
+        return;
+    struct demux_internal *in = demuxer->in;
+    mp_assert(demuxer == in->d_user);
+
+    mp_mutex_lock(&in->lock);
+    in->network_changed = true;
+    mp_cond_signal(&in->wakeup);
+    mp_mutex_unlock(&in->lock);
+}
+
+static void sync_stream_network_status_locked(struct demux_internal *in)
+{
+    struct stream *st = in->d_thread ? in->d_thread->stream : NULL;
+    if (!st)
+        return;
+    struct stream_network_status prev = in->net_status;
+    in->net_status = st->net_status;
+    bool changed =
+        prev.recovery_state != in->net_status.recovery_state ||
+        prev.recovery_attempt != in->net_status.recovery_attempt ||
+        prev.recovery_episode != in->net_status.recovery_episode ||
+        prev.error_domain != in->net_status.error_domain ||
+        prev.error_code != in->net_status.error_code ||
+        prev.http_status != in->net_status.http_status ||
+        prev.requires_reresolve != in->net_status.requires_reresolve;
+    if (changed && in->wakeup_cb)
+        in->wakeup_cb(in->wakeup_cb_ctx);
+}
 const char *stream_type_name(enum stream_type type)
 {
     switch (type) {
@@ -2247,7 +2280,7 @@ static void adjust_seek_range_on_packet(struct demux_stream *ds,
     if (!ds->in->seekable_cache)
         return;
 
-    bool new_eof = !dp;
+    bool new_eof = !dp && !ds->in->stream_error;
     bool update_ranges = queue->is_eof != new_eof;
     queue->is_eof = new_eof;
 
@@ -2696,6 +2729,7 @@ static bool read_packet(struct demux_internal *in)
 
     mp_mutex_lock(&in->lock);
     update_cache(in);
+    sync_stream_network_status_locked(in);
 
     // Propagate any stream-level error the demuxer recorded during the
     // packet read. This is sticky in in->stream_error (cleared on
@@ -2703,8 +2737,11 @@ static bool read_packet(struct demux_internal *in)
     // preserved until the next seek, even if the read itself returned a
     // benign EOF afterwards.
     if (demux->stream_error) {
+        bool was_error = in->stream_error;
         in->stream_error = true;
         demux->stream_error = false;
+        if (!was_error && in->wakeup_cb)
+            in->wakeup_cb(in->wakeup_cb_ctx);
     }
 
     if (pkt) {
@@ -2869,6 +2906,32 @@ static void execute_nav_refresh(struct demux_internal *in)
     mp_mutex_lock(&in->lock);
 }
 
+static void execute_network_changed(struct demux_internal *in)
+{
+    in->network_changed = false;
+
+    mp_mutex_unlock(&in->lock);
+
+    if (in->d_thread && in->d_thread->stream)
+        stream_notify_network_changed(in->d_thread->stream);
+
+    mp_mutex_lock(&in->lock);
+    if (in->eof && in->stream_error && !in->seeking &&
+        in->d_thread && in->d_thread->stream &&
+        in->d_thread->stream->seek_recovery_pending)
+    {
+        in->eof = false;
+        in->stream_error = false;
+        in->reading = true;
+        for (int n = 0; n < in->num_streams; n++)
+            in->streams[n]->ds->eof = false;
+        mp_cond_signal(&in->wakeup);
+        if (in->wakeup_cb)
+            in->wakeup_cb(in->wakeup_cb_ctx);
+    }
+    sync_stream_network_status_locked(in);
+}
+
 static void execute_seek(struct demux_internal *in)
 {
     int flags = in->seek_flags;
@@ -2903,6 +2966,7 @@ static void execute_seek(struct demux_internal *in)
 
     mp_mutex_lock(&in->lock);
 
+    sync_stream_network_status_locked(in);
     in->seeking_in_progress = MP_NOPTS_VALUE;
 }
 
@@ -2999,6 +3063,10 @@ static bool thread_work(struct demux_internal *in)
     }
     if (in->nav_refresh) {
         execute_nav_refresh(in);
+        return true;
+    }
+    if (in->network_changed) {
+        execute_network_changed(in);
         return true;
     }
     if (in->need_back_seek) {
@@ -4285,7 +4353,7 @@ static struct demux_cached_range *find_cache_seek_range(struct demux_internal *i
                        n, r->seek_start, r->seek_end, r->is_bof, r->is_eof);
 
             if ((pts >= r->seek_start || r->is_bof) &&
-                (pts <= r->seek_end || r->is_eof))
+                (pts <= r->seek_end || (r->is_eof && !in->stream_error)))
             {
                 MP_VERBOSE(in, "...using this range for in-cache seek.\n");
                 res = r;
@@ -4456,7 +4524,8 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
     }
 
     in->eof = false;
-    in->stream_error = false;
+    if (!cache_target)
+        in->stream_error = false;
     in->reading = false;
     in->back_demuxing = set_backwards;
 
@@ -5518,6 +5587,15 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
     *r = (struct demux_reader_state){
         .eof = in->eof,
         .stream_error = in->stream_error,
+        .network_recovery_state = in->net_status.recovery_state,
+        .network_recovery_attempt = in->net_status.recovery_attempt,
+        .network_recovery_episode = in->net_status.recovery_episode,
+        .network_error_domain = in->net_status.error_domain,
+        .network_error_code = in->net_status.error_code,
+        .network_http_status = in->net_status.http_status,
+        .network_redirected = in->net_status.redirected,
+        .network_requires_reresolve = in->net_status.requires_reresolve,
+        .network_last_progress_ns = in->net_status.last_progress_ns,
         .ts_info = {
             .reader = MP_NOPTS_VALUE,
             .end = MP_NOPTS_VALUE,
@@ -5590,7 +5668,7 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
                     .end = MP_ADD_PTS(range->seek_end, in->ts_offset),
                 };
             r->bof_cached |= range->is_bof;
-            r->eof_cached |= range->is_eof;
+            r->eof_cached |= range->is_eof && !in->stream_error;
         }
     }
 

@@ -280,6 +280,36 @@ struct stream_avseek {
 struct stream;
 struct stream_open_args;
 struct stream_lru_cache;
+
+enum stream_network_recovery_state {
+    STREAM_RECOVERY_HEALTHY = 0,
+    STREAM_RECOVERY_RECOVERING = 1,
+    STREAM_RECOVERY_NEEDS_RERESOLVE = 2,
+    STREAM_RECOVERY_EXHAUSTED = 3,
+};
+
+enum stream_network_error_domain {
+    STREAM_ERR_DOMAIN_NONE = 0,
+    STREAM_ERR_DOMAIN_TRANSPORT = 1,
+    STREAM_ERR_DOMAIN_TLS = 2,
+    STREAM_ERR_DOMAIN_HTTP = 3,
+    STREAM_ERR_DOMAIN_TIMEOUT = 4,
+    STREAM_ERR_DOMAIN_RANGE = 5,
+    STREAM_ERR_DOMAIN_CANCELLED = 6,
+};
+
+struct stream_network_status {
+    int recovery_state;          // enum stream_network_recovery_state
+    int recovery_attempt;        // 1-based attempt in current episode (0 if none)
+    uint64_t recovery_episode;   // monotonically increasing episode id per stream
+    int error_domain;            // enum stream_network_error_domain
+    int error_code;              // CURLcode or AVERROR (0 if none)
+    int http_status;             // HTTP status code (0 if none)
+    bool redirected;             // true if effective request followed >= 1 redirect
+    bool requires_reresolve;     // true if host should re-resolve the playback URL
+    int64_t last_progress_ns;    // mp_time_ns() of last successful read progress
+};
+
 typedef struct stream_info_st {
     const char *name;
     // opts is set from ->opts
@@ -348,6 +378,10 @@ typedef struct stream {
     // NULL-deref the backend or serve bytes from the wrong offset. Recovery
     // requires reopening the stream from scratch (a fresh stream object).
     bool broken;
+    // Single recovery admission granted by an explicit user/demuxer seek or
+    // network-change signal when a reconnectable stream was marked broken.
+    bool seek_recovery_pending;
+    struct stream_network_status net_status;
     int mode; //STREAM_READ or STREAM_WRITE
     int stream_origin; // any STREAM_ORIGIN_*
     void *priv; // used for DVD, TV, RTSP etc
@@ -445,6 +479,8 @@ int stream_peek(stream_t *s, int forward_size);
 int stream_read_peek(stream_t *s, void *buf, int buf_size);
 void stream_drop_buffers(stream_t *s);
 void stream_reset_network_cursors(stream_t *s);
+void stream_notify_network_changed(stream_t *s);
+int stream_try_reconnect(stream_t *s, int64_t pos);
 void stream_rebase_position(stream_t *s);
 int64_t stream_get_size(stream_t *s);
 int64_t stream_get_io_deadline(struct stream *s);

@@ -465,6 +465,10 @@ typedef struct MPContext {
     double cache_stop_time;
     int cache_buffer;
     double cache_update_pts;
+    bool last_stream_error;
+    int last_net_recovery_state;
+    int last_net_recovery_attempt;
+    uint64_t last_net_recovery_episode;
 
     struct mp_decoder_stall decoder_stall;
 

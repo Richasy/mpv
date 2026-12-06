@@ -784,6 +784,168 @@ static void stream_begin_read_recovery(struct stream *s)
     }
 }
 
+static bool stream_error_is_retryable_for_reopen(stream_t *s, bool after_reopen)
+{
+    struct stream_network_status *st = &s->net_status;
+    if (st->error_domain == STREAM_ERR_DOMAIN_RANGE ||
+        st->error_domain == STREAM_ERR_DOMAIN_CANCELLED)
+        return false;
+    if (st->error_domain == STREAM_ERR_DOMAIN_TLS) {
+        // Never retry certificate verification failures (CURLE_PEER_FAILED_VERIFICATION=60,
+        // CURLE_SSL_CACERT_BADFILE=77). Transient TLS handshake errors (e.g. 35) are retryable.
+        if (st->error_code == 60 || st->error_code == 77)
+            return false;
+        return true;
+    }
+    if (st->error_domain == STREAM_ERR_DOMAIN_HTTP) {
+        int code = st->http_status;
+        if (code == 0) {
+            if (st->error_code == AVERROR_HTTP_SERVER_ERROR)
+                return true;
+            if (st->error_code == AVERROR_HTTP_OTHER_4XX)
+                return !after_reopen && st->redirected;
+            return false;
+        }
+        if (code == 429)
+            return false;
+        if (code == 403 || code == 410) {
+            if (!after_reopen && st->redirected)
+                return true;
+            st->requires_reresolve = true;
+            return false;
+        }
+        if (code == 404) {
+            if (!after_reopen && st->redirected)
+                return true;
+            return false;
+        }
+        if (code == 408 || code == 500 || code == 502 || code == 503 ||
+            code == 504 || (code >= 520 && code <= 524))
+            return true;
+        if (code >= 400 && code < 500)
+            return false;
+    }
+    return true;
+}
+
+static bool stream_wait_reopen_backoff(stream_t *s, int attempt)
+{
+    if (attempt <= 0)
+        return false;
+    double delay = attempt == 1 ? 0.5 : 1.5;
+    int64_t deadline = stream_get_io_deadline(s);
+    if (deadline) {
+        double remaining = MP_TIME_NS_TO_S(deadline - mp_time_ns());
+        if (remaining <= 0)
+            return true;
+        delay = MPMIN(delay, remaining);
+    }
+    if (s->cancel) {
+        if (mp_cancel_wait(s->cancel, MPMAX(delay, 0)))
+            return true;
+    } else if (delay > 0) {
+        mp_sleep_ns(MP_TIME_S_TO_NS(delay));
+    }
+    return stream_read_deadline_expired(s);
+}
+
+static void stream_mark_recovery_healthy(stream_t *s)
+{
+    s->net_status.last_progress_ns = mp_time_ns();
+    if (s->net_status.recovery_state != STREAM_RECOVERY_HEALTHY ||
+        s->net_status.error_domain != STREAM_ERR_DOMAIN_NONE ||
+        s->net_status.http_status != 0 ||
+        s->net_status.requires_reresolve)
+    {
+        s->net_status.recovery_state = STREAM_RECOVERY_HEALTHY;
+        s->net_status.recovery_attempt = 0;
+        s->net_status.error_domain = STREAM_ERR_DOMAIN_NONE;
+        s->net_status.error_code = 0;
+        s->net_status.http_status = 0;
+        s->net_status.requires_reresolve = false;
+    }
+}
+
+static void stream_mark_broken_and_exhausted(stream_t *s, bool log_reopen_failed)
+{
+    if (log_reopen_failed)
+        MP_WARN(s, "reopen failed; marking stream broken\n");
+    s->broken = true;
+    s->net_status.recovery_state = s->net_status.requires_reresolve
+        ? STREAM_RECOVERY_NEEDS_RERESOLVE
+        : STREAM_RECOVERY_EXHAUSTED;
+    if (!s->error && !mp_cancel_test(s->cancel))
+        s->error = -1;
+}
+
+int stream_try_reconnect(stream_t *s, int64_t pos)
+{
+    if (!s || !s->reconnect || mp_cancel_test(s->cancel))
+        return STREAM_ERROR;
+
+    bool from_failure = s->broken || s->error != 0;
+    int64_t previous_deadline = s->read_deadline;
+    int64_t previous_recovery = s->read_recovery_deadline;
+    bool owns_deadline = !previous_recovery && !s->read_deadline_parent;
+    if (owns_deadline)
+        stream_begin_read_recovery(s);
+
+    if (from_failure && s->net_status.recovery_state == STREAM_RECOVERY_HEALTHY)
+        s->net_status.recovery_episode++;
+
+    int result = STREAM_ERROR;
+    bool backend_torn_down = s->broken;
+    for (int attempt = 0;
+         attempt < STREAM_MID_STREAM_REOPEN_ATTEMPTS &&
+         !mp_cancel_test(s->cancel) &&
+         !stream_read_deadline_expired(s);
+         attempt++)
+    {
+        if (attempt > 0 && !stream_error_is_retryable_for_reopen(s, true))
+            break;
+        if (stream_wait_reopen_backoff(s, attempt))
+            break;
+
+        if (from_failure || attempt > 0) {
+            if (s->net_status.recovery_state == STREAM_RECOVERY_HEALTHY)
+                s->net_status.recovery_episode++;
+            s->net_status.recovery_state = STREAM_RECOVERY_RECOVERING;
+            s->net_status.recovery_attempt = attempt + 1;
+        }
+        MP_VERBOSE(s, "reopening source at pos %" PRId64 " (attempt %d/%d)\n",
+                   pos, attempt + 1, STREAM_MID_STREAM_REOPEN_ATTEMPTS);
+
+        if (s->lru_cache)
+            stream_lru_cache_prepare_reconnect(s->lru_cache);
+
+        if (s->reconnect(s, pos) == STREAM_OK) {
+            s->broken = false;
+            backend_torn_down = false;
+            s->error = 0;
+            if (s->lru_cache)
+                stream_lru_cache_reenable_after_reconnect(s->lru_cache, pos);
+            result = STREAM_OK;
+            break;
+        }
+        backend_torn_down = true;
+        if (!stream_error_is_retryable_for_reopen(s, true))
+            break;
+    }
+
+    if (result != STREAM_OK) {
+        if (backend_torn_down)
+            s->broken = true;
+        if (!mp_cancel_test(s->cancel))
+            stream_mark_broken_and_exhausted(s, true);
+    }
+
+    if (owns_deadline) {
+        s->read_deadline = previous_deadline;
+        s->read_recovery_deadline = previous_recovery;
+    }
+    return result;
+}
+
 // One read attempt at the current logical position through whichever path is
 // active (LRU cache or direct backend). Returns bytes read (0 on EOF / error /
 // cancel); does not advance s->pos or touch s->eof -- the caller does that.
@@ -813,7 +975,16 @@ static int stream_read_unbuffered_impl(stream_t *s, void *buf, int len)
     if (len <= 0)
         return 0;
 
-    int res = stream_read_backend(s, buf, len);
+    int res = 0;
+    if (s->seek_recovery_pending && s->reconnect &&
+        !mp_cancel_test(s->cancel))
+    {
+        s->seek_recovery_pending = false;
+        if (stream_try_reconnect(s, s->pos) == STREAM_OK)
+            res = stream_read_backend(s, buf, len);
+    } else {
+        res = stream_read_backend(s, buf, len);
+    }
 
     if (res <= 0 && s->error && mp_prefetch_active(s->prefetch)) {
         atomic_store(&s->prefetch->failed, true);
@@ -839,6 +1010,15 @@ static int stream_read_unbuffered_impl(stream_t *s, void *buf, int len)
     //
     // s->reconnect is only set for recoverable HTTP-like network backends,
     // so local files and non-network streams skip this entirely.
+    bool attempted_reopen = false;
+    bool backend_torn_down = false;
+    if (res <= 0 && s->error != 0 && s->reconnect && !s->broken &&
+        !mp_cancel_test(s->cancel) && !stream_read_deadline_expired(s) &&
+        stream_error_is_retryable_for_reopen(s, false))
+    {
+        if (s->net_status.recovery_state == STREAM_RECOVERY_HEALTHY)
+            s->net_status.recovery_episode++;
+    }
     for (int attempt = 0;
          res <= 0 && s->error != 0 && s->reconnect && !s->broken
              && !mp_cancel_test(s->cancel)
@@ -846,20 +1026,14 @@ static int stream_read_unbuffered_impl(stream_t *s, void *buf, int len)
              && attempt < STREAM_MID_STREAM_REOPEN_ATTEMPTS;
          attempt++)
     {
-        // No delay before the first retry (the common case is a single
-        // expired link that a fresh reopen fixes instantly); back off on
-        // later attempts. mp_cancel_wait() (unlike mp_cancel_test) is not
-        // NULL-safe and returns true if cancelled, so guard s->cancel.
-        if (attempt > 0 && s->cancel) {
-            int64_t deadline = stream_get_io_deadline(s);
-            double delay = attempt;
-            if (deadline)
-                delay = MPMIN(delay, MP_TIME_NS_TO_S(deadline - mp_time_ns()));
-            if (mp_cancel_wait(s->cancel, MPMAX(delay, 0)) ||
-                stream_read_deadline_expired(s))
-                break;
-        }
+        if (!stream_error_is_retryable_for_reopen(s, attempted_reopen))
+            break;
+        if (stream_wait_reopen_backoff(s, attempt))
+            break;
 
+        attempted_reopen = true;
+        s->net_status.recovery_state = STREAM_RECOVERY_RECOVERING;
+        s->net_status.recovery_attempt = attempt + 1;
         MP_WARN(s, "network read failed at pos %" PRId64 " (err=%d); reopening "
                 "source to refresh the redirect/link (attempt %d/%d)\n",
                 s->pos, s->error, attempt + 1,
@@ -869,18 +1043,22 @@ static int stream_read_unbuffered_impl(stream_t *s, void *buf, int len)
             stream_lru_cache_prepare_reconnect(s->lru_cache);
 
         if (s->reconnect(s, s->pos) != STREAM_OK) {
-            // The backend is left unusable (stream_lavf nulls priv on a failed
-            // reopen, or it could not reach s->pos). Mark the stream broken so
-            // no further read/seek touches the dead backend.
-            MP_WARN(s, "reopen failed; marking stream broken\n");
-            s->broken = true;
-            break;
+            // Backend priv is torn down cleanly; keep retrying remaining
+            // attempts for transient transport/TLS/5xx failures, and only mark
+            // the stream broken once all attempts fail or a permanent error hits.
+            backend_torn_down = true;
+            if (!s->error && !mp_cancel_test(s->cancel))
+                s->error = -1;
+            if (!stream_error_is_retryable_for_reopen(s, true))
+                break;
+            continue;
         }
 
+        backend_torn_down = false;
         // Cached bytes remain valid, and the reopened backend is exactly at
         // s->pos. Do not seek it again: curl would start another HTTP request.
         if (s->lru_cache)
-            stream_lru_cache_finish_reconnect(s->lru_cache, s->pos);
+            stream_lru_cache_reenable_after_reconnect(s->lru_cache, s->pos);
         s->error = 0;
 
         res = stream_read_backend(s, buf, len);
@@ -889,7 +1067,20 @@ static int stream_read_unbuffered_impl(stream_t *s, void *buf, int len)
     if (res <= 0) {
         if (!mp_cancel_test(s->cancel) && stream_read_deadline_expired(s)) {
             s->error = AVERROR(ETIMEDOUT);
+            if (s->net_status.error_domain == STREAM_ERR_DOMAIN_NONE)
+                s->net_status.error_domain = STREAM_ERR_DOMAIN_TIMEOUT;
             MP_WARN(s, "Network data wait exhausted its timeout budget.\n");
+        }
+        if (backend_torn_down)
+            s->broken = true;
+        if (!mp_cancel_test(s->cancel)) {
+            if (backend_torn_down) {
+                stream_mark_broken_and_exhausted(s, true);
+            } else if (s->error != 0 && s->is_network) {
+                s->net_status.recovery_state = s->net_status.requires_reresolve
+                    ? STREAM_RECOVERY_NEEDS_RERESOLVE
+                    : STREAM_RECOVERY_EXHAUSTED;
+            }
         }
         s->eof = 1;
         return 0;
@@ -899,6 +1090,8 @@ static int stream_read_unbuffered_impl(stream_t *s, void *buf, int len)
     s->eof = 0;
     s->pos += res;
     s->total_unbuffered_read_bytes += res;
+    if (s->is_network)
+        stream_mark_recovery_healthy(s);
     return res;
 }
 
@@ -1107,8 +1300,18 @@ static bool stream_seek_unbuffered(stream_t *s, int64_t newpos)
     // transport may be torn down (e.g. stream_lavf priv == NULL) or detached
     // from the logical position. Refuse the seek; the stream needs reopening
     // from scratch.
-    if (s->broken)
-        return false;
+    if (s->broken) {
+        if (!s->seek_recovery_pending || !s->reconnect ||
+            mp_cancel_test(s->cancel))
+            return false;
+        s->seek_recovery_pending = false;
+        if (stream_try_reconnect(s, newpos) != STREAM_OK)
+            return false;
+        stream_drop_buffers(s);
+        s->pos = newpos;
+        s->eof = 0;
+        return true;
+    }
     if (newpos != s->pos) {
         int64_t old_pos = s->pos;
         double t0 = mp_time_sec();
@@ -1177,8 +1380,29 @@ static bool stream_seek_unbuffered(stream_t *s, int64_t newpos)
 
 void stream_reset_network_cursors(stream_t *s)
 {
-    if (s)
-        stream_lru_cache_reset_connections(s->lru_cache);
+    if (!s)
+        return;
+    stream_lru_cache_reset_connections(s->lru_cache);
+    if (s->broken && s->reconnect && !mp_cancel_test(s->cancel))
+        s->seek_recovery_pending = true;
+}
+
+void stream_notify_network_changed(stream_t *s)
+{
+    if (!s)
+        return;
+#if HAVE_LIBCURL
+    if (s->global)
+        mp_curl_notify_network_changed(s->global, true);
+#endif
+    stream_lru_cache_reset_connections(s->lru_cache);
+    if ((s->broken || s->error != 0) && s->reconnect &&
+        !mp_cancel_test(s->cancel))
+    {
+        s->seek_recovery_pending = true;
+        s->eof = 0;
+        stream_drop_buffers(s);
+    }
 }
 
 bool stream_seek(stream_t *s, int64_t pos)

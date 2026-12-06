@@ -66,6 +66,8 @@ struct sd_ass_priv {
     struct sub_text_replacement *replacements;
     int num_replacements;
     uint64_t layout_sample_hash;
+    double ass_font_scale;
+    bool ass_preserve_layout;
 };
 
 struct seen_packet {
@@ -563,44 +565,413 @@ static char *event_text(struct sd_ass_priv *ctx, ASS_Event *event)
     return replacement_text(ctx->replacements, ctx->num_replacements, event);
 }
 
-ASS_Image *mp_ass_render_replacements(
-    ASS_Renderer *renderer, ASS_Track *track, long long ts, int *changed,
-    const struct sub_text_replacement *replacements, int num_replacements,
-    long long prune_delay)
+struct ass_event_layout {
+    int index;
+    int layer;
+    int orig_read_order;
+    int orig_margin_v;
+    int valign;
+    bool is_explicit;
+    bool detect_collisions;
+    char *orig_text;
+    char *render_text;
+    int render_margin_v;
+    int render_read_order;
+};
+
+static bool match_ass_tag(const char **p, const char *name)
 {
+    size_t len = strlen(name);
+    if (strncmp(*p, name, len) != 0)
+        return false;
+    *p += len;
+    return true;
+}
+
+static bool ass_effect_is_scroll(const char *effect)
+{
+    if (!effect || !effect[0])
+        return false;
+    return strncmp(effect, "Banner;", 7) == 0 ||
+           strncmp(effect, "Scroll up;", 10) == 0 ||
+           strncmp(effect, "Scroll down;", 12) == 0;
+}
+
+// Matches libass ass_event_has_hard_overrides().
+static bool ass_text_has_hard_overrides(const char *str)
+{
+    if (!str)
+        return false;
+    while (*str) {
+        if (str[0] == '\\' && str[1] != '\0') {
+            str += 2;
+        } else if (str[0] == '{') {
+            str++;
+            while (*str && *str != '}') {
+                if (*str == '\\') {
+                    const char *p = str + 1;
+                    if (match_ass_tag(&p, "pos") || match_ass_tag(&p, "move") ||
+                        match_ass_tag(&p, "clip") || match_ass_tag(&p, "iclip") ||
+                        match_ass_tag(&p, "org") || match_ass_tag(&p, "pbo") ||
+                        match_ass_tag(&p, "p"))
+                        return true;
+                }
+                str++;
+            }
+        } else {
+            str++;
+        }
+    }
+    return false;
+}
+
+static int parse_ass_int(const char *p, const char *end)
+{
+    while (p < end && (*p == ' ' || *p == '\t'))
+        p++;
+    bool neg = false;
+    if (p < end && (*p == '+' || *p == '-')) {
+        neg = (*p == '-');
+        p++;
+    }
+    int64_t val = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (val < INT_MAX)
+            val = val * 10 + (*p - '0');
+        p++;
+    }
+    if (neg)
+        val = -val;
+    return (int)MPCLAMP(val, INT_MIN, INT_MAX);
+}
+
+static int ass_numpad_to_align(int val)
+{
+    int halign = ((val - 1) % 3) + 1;
+    if (val <= 3)
+        return VALIGN_SUB | halign;
+    if (val <= 6)
+        return VALIGN_CENTER | halign;
+    return VALIGN_TOP | halign;
+}
+
+static int scale_ass_margin_v(int orig_margin_v, int play_res_y,
+                              double font_scale)
+{
+    if (orig_margin_v <= 0 || font_scale <= 0.0 ||
+        fabs(font_scale - 1.0) <= 1e-6)
+        return orig_margin_v;
+    if (play_res_y <= 0)
+        play_res_y = MP_ASS_FONT_PLAYRESY;
+    long scaled = lrint((double)orig_margin_v * font_scale);
+    if (scaled < 1)
+        scaled = 1;
+    if (font_scale > 1.0) {
+        int max_margin = MPMAX(orig_margin_v, play_res_y / 2);
+        if (scaled > max_margin)
+            scaled = max_margin;
+    }
+    return (int)MPCLAMP(scaled, 1, INT_MAX);
+}
+
+static struct ass_event_layout inspect_ass_event_layout(
+    const ASS_Track *track, const ASS_Event *event, char *render_text, int index)
+{
+    const ASS_Style *style = (event->Style >= 0 && event->Style < track->n_styles)
+        ? &track->styles[event->Style] : NULL;
+    int style_align = style ? style->Alignment : (VALIGN_SUB | HALIGN_CENTER);
+    int align = style_align;
+    bool parsed_align = false;
+    bool is_explicit = ass_effect_is_scroll(event->Effect) ||
+                       ass_text_has_hard_overrides(render_text);
+    bool detect_collisions = !is_explicit;
+
+    if (!is_explicit && render_text) {
+        const char *p = render_text;
+        while (*p) {
+            if (p[0] == '\\' && p[1] != '\0') {
+                p += 2;
+                continue;
+            }
+            if (p[0] != '{') {
+                p++;
+                continue;
+            }
+            p++;
+            while (*p && *p != '}') {
+                if (*p != '\\') {
+                    p++;
+                    continue;
+                }
+                p++;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+                const char *tag_start = p;
+                while (*p && *p != '\\' && *p != '}' && *p != '(')
+                    p++;
+                const char *tag_end = p;
+                bool has_paren = (*p == '(');
+                if (has_paren) {
+                    p++;
+                    while (*p && *p != ')' && *p != '}') {
+                        if (*p == '\\') {
+                            while (*p && *p != ')' && *p != '}')
+                                p++;
+                            break;
+                        }
+                        p++;
+                    }
+                    if (*p == ')')
+                        p++;
+                }
+                while (tag_end > tag_start &&
+                       (tag_end[-1] == ' ' || tag_end[-1] == '\t'))
+                    tag_end--;
+                const char *t = tag_start;
+                if (has_paren && match_ass_tag(&t, "t") && t == tag_end) {
+                    detect_collisions = false;
+                } else if (match_ass_tag(&t, "alpha")) {
+                    // Ignore \alpha so it cannot match \a below.
+                } else if (match_ass_tag(&t, "an")) {
+                    if (!parsed_align) {
+                        int val = parse_ass_int(t, tag_end);
+                        align = (val >= 1 && val <= 9)
+                            ? ass_numpad_to_align(val) : style_align;
+                        parsed_align = true;
+                    }
+                } else if (match_ass_tag(&t, "a")) {
+                    if (!parsed_align) {
+                        int val = parse_ass_int(t, tag_end);
+                        align = (val >= 1 && val <= 11)
+                            ? (((val & 3) == 0) ? 5 : val) : style_align;
+                        parsed_align = true;
+                    }
+                }
+            }
+            if (*p == '}')
+                p++;
+        }
+    }
+
+    int orig_margin_v = event->MarginV ? event->MarginV
+                                       : (style ? style->MarginV : 0);
+    return (struct ass_event_layout){
+        .index = index,
+        .layer = event->Layer,
+        .orig_read_order = event->ReadOrder,
+        .orig_margin_v = orig_margin_v,
+        .valign = align & 12,
+        .is_explicit = is_explicit,
+        .detect_collisions = detect_collisions,
+        .orig_text = event->Text,
+        .render_text = render_text,
+        .render_margin_v = event->MarginV,
+        .render_read_order = event->ReadOrder,
+    };
+}
+
+static int cmp_layout_by_layer_readorder(const void *a, const void *b)
+{
+    const struct ass_event_layout *ea = a;
+    const struct ass_event_layout *eb = b;
+    if (ea->layer != eb->layer)
+        return (ea->layer > eb->layer) - (ea->layer < eb->layer);
+    if (ea->orig_read_order != eb->orig_read_order)
+        return (ea->orig_read_order > eb->orig_read_order) -
+               (ea->orig_read_order < eb->orig_read_order);
+    return (ea->index > eb->index) - (ea->index < eb->index);
+}
+
+static int cmp_layout_by_margin(const void *a, const void *b)
+{
+    const struct ass_event_layout *ea = a;
+    const struct ass_event_layout *eb = b;
+    if (ea->orig_margin_v != eb->orig_margin_v)
+        return (ea->orig_margin_v > eb->orig_margin_v) -
+               (ea->orig_margin_v < eb->orig_margin_v);
+    if (ea->orig_read_order != eb->orig_read_order)
+        return (ea->orig_read_order > eb->orig_read_order) -
+               (ea->orig_read_order < eb->orig_read_order);
+    return (ea->index > eb->index) - (ea->index < eb->index);
+}
+
+// Keep colliding dialogue events ordered from the nearest screen edge outward
+// (ascending MarginV) so font scaling or wrapping pushes outer lines further
+// inward instead of flipping inner lines past them.
+static bool stabilize_layer_collision_order(void *tmp,
+                                            struct ass_event_layout *active,
+                                            int n_active)
+{
+    if (n_active < 2)
+        return false;
+
+    qsort(active, n_active, sizeof(*active), cmp_layout_by_layer_readorder);
+
+    bool changed_any = false;
+    int *slots = talloc_array(tmp, int, n_active);
+    struct ass_event_layout *group = talloc_array(tmp, struct ass_event_layout, n_active);
+
+    static const int valigns[] = { VALIGN_SUB, VALIGN_TOP };
+
+    for (int start = 0; start < n_active;) {
+        int end = start + 1;
+        while (end < n_active && active[end].layer == active[start].layer)
+            end++;
+
+        bool layer_changed = false;
+        if (end - start >= 2) {
+            for (int v = 0; v < MP_ARRAY_SIZE(valigns); v++) {
+                int n_group = 0;
+                bool out_of_order = false;
+                for (int i = start; i < end; i++) {
+                    if (active[i].is_explicit || !active[i].detect_collisions ||
+                        active[i].valign != valigns[v])
+                        continue;
+                    if (n_group > 0 &&
+                        active[i].orig_margin_v < group[n_group - 1].orig_margin_v)
+                        out_of_order = true;
+                    slots[n_group] = i;
+                    group[n_group] = active[i];
+                    n_group++;
+                }
+                if (!out_of_order)
+                    continue;
+                qsort(group, n_group, sizeof(*group), cmp_layout_by_margin);
+                for (int k = 0; k < n_group; k++)
+                    active[slots[k]] = group[k];
+                layer_changed = true;
+            }
+        }
+        if (layer_changed) {
+            for (int i = start; i < end; i++)
+                active[i].render_read_order = i - start;
+            changed_any = true;
+        }
+        start = end;
+    }
+    return changed_any;
+}
+
+ASS_Image *mp_ass_render_frame(
+    ASS_Renderer *renderer, ASS_Track *track, long long ts, int *changed,
+    const struct mp_ass_render_opts *opts)
+{
+    const struct sub_text_replacement *replacements = opts ? opts->replacements : NULL;
+    int num_replacements = opts ? opts->num_replacements : 0;
+    long long prune_delay = opts ? opts->prune_delay : -1;
+    double font_scale = opts ? opts->font_scale : 1.0;
+    bool preserve_layout = opts ? opts->preserve_layout : false;
 #if LIBASS_VERSION < 0x01703010
     (void)prune_delay;
 #endif
     // No packet parsing or decoder callbacks can run while the caller holds
-    // its lock. Only Text is substituted; the original libass track is used.
-    char **original = NULL;
-    if (num_replacements && track->n_events) {
-#if LIBASS_VERSION >= 0x01703010
-        // libass may compact/free events during rendering. Delay that until
-        // canonical pointers are restored, preserving the user's prune policy.
-        ass_configure_prune(track, -1);
-#endif
-        original = talloc_array(NULL, char *, track->n_events);
+    // its lock. Active events may receive temporary Text, MarginV, or ReadOrder
+    // overrides during rendering and are restored before pruning.
+    void *tmp = NULL;
+    struct ass_event_layout *active = NULL;
+    int n_active = 0;
+    bool need_override = false;
+
+    if (track->n_events && (num_replacements || preserve_layout)) {
         for (int n = 0; n < track->n_events; n++) {
             ASS_Event *event = &track->events[n];
-            original[n] = event->Text;
             if (ts >= event->Start && ts < event->Start + event->Duration)
-                event->Text = replacement_text(replacements, num_replacements,
-                                               event);
+                n_active++;
         }
     }
+
+    if (n_active > 0) {
+        tmp = talloc_new(NULL);
+        active = talloc_array(tmp, struct ass_event_layout, n_active);
+        int pos = 0;
+        for (int n = 0; n < track->n_events; n++) {
+            ASS_Event *event = &track->events[n];
+            if (ts < event->Start || ts >= event->Start + event->Duration)
+                continue;
+            char *rtext = replacement_text(replacements, num_replacements, event);
+            if (rtext != event->Text)
+                need_override = true;
+            struct ass_event_layout item = preserve_layout
+                ? inspect_ass_event_layout(track, event, rtext, n)
+                : (struct ass_event_layout){
+                    .index = n,
+                    .orig_text = event->Text,
+                    .render_text = rtext,
+                    .render_margin_v = event->MarginV,
+                    .render_read_order = event->ReadOrder,
+                };
+            if (preserve_layout && !item.is_explicit &&
+                (item.valign == VALIGN_SUB || item.valign == VALIGN_TOP) &&
+                item.orig_margin_v > 0)
+            {
+                int scaled = scale_ass_margin_v(item.orig_margin_v,
+                                                track->PlayResY, font_scale);
+                if (scaled != item.orig_margin_v) {
+                    item.render_margin_v = scaled;
+                    need_override = true;
+                }
+            }
+            active[pos++] = item;
+        }
+        if (preserve_layout &&
+            stabilize_layer_collision_order(tmp, active, n_active))
+        {
+            need_override = true;
+        }
+    }
+
+    int *saved_margin_v = NULL;
+    int *saved_read_order = NULL;
+    if (need_override) {
+#if LIBASS_VERSION >= 0x01703010
+        // libass may compact/free events during rendering. Delay that until
+        // canonical fields are restored, preserving the user's prune policy.
+        ass_configure_prune(track, -1);
+#endif
+        saved_margin_v = talloc_array(tmp, int, n_active);
+        saved_read_order = talloc_array(tmp, int, n_active);
+        for (int i = 0; i < n_active; i++) {
+            ASS_Event *event = &track->events[active[i].index];
+            saved_margin_v[i] = event->MarginV;
+            saved_read_order[i] = event->ReadOrder;
+            event->Text = active[i].render_text;
+            event->MarginV = active[i].render_margin_v;
+            event->ReadOrder = active[i].render_read_order;
+        }
+    }
+
     ASS_Image *images = ass_render_frame(renderer, track, ts, changed);
-    if (original) {
-        for (int n = 0; n < track->n_events; n++)
-            track->events[n].Text = original[n];
-        talloc_free(original);
+
+    if (need_override) {
+        for (int i = 0; i < n_active; i++) {
+            ASS_Event *event = &track->events[active[i].index];
+            event->Text = active[i].orig_text;
+            event->MarginV = saved_margin_v[i];
+            event->ReadOrder = saved_read_order[i];
+        }
 #if LIBASS_VERSION >= 0x01703010
         ass_configure_prune(track, prune_delay);
         if (prune_delay >= 0)
             ass_prune_events(track, ts - prune_delay);
 #endif
     }
+    talloc_free(tmp);
     return images;
+}
+
+ASS_Image *mp_ass_render_replacements(
+    ASS_Renderer *renderer, ASS_Track *track, long long ts, int *changed,
+    const struct sub_text_replacement *replacements, int num_replacements,
+    long long prune_delay)
+{
+    struct mp_ass_render_opts opts = {
+        .replacements = replacements,
+        .num_replacements = num_replacements,
+        .prune_delay = prune_delay,
+        .font_scale = 1.0,
+        .preserve_layout = false,
+    };
+    return mp_ass_render_frame(renderer, track, ts, changed, &opts);
 }
 
 static void clear_replacements(struct sd_ass_priv *ctx)
@@ -864,6 +1235,10 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
     ass_set_font_scale(priv, set_font_scale);
     ass_set_hinting(priv, set_hinting);
     ass_set_line_spacing(priv, set_line_spacing);
+    ctx->ass_font_scale = set_font_scale;
+    ctx->ass_preserve_layout =
+        !converted &&
+        shared_opts->ass_style_override[sd->order] != ASS_STYLE_OVERRIDE_NONE;
 #if LIBASS_VERSION >= 0x01600010
     if (converted) {
         ass_track_set_feature(track, ASS_FEATURE_WRAP_UNICODE, 1);
@@ -1040,9 +1415,15 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         fill_plaintext(sd, pts);
 
     int changed;
-    ASS_Image *imgs = mp_ass_render_replacements(
-        renderer, track, ts, &changed, ctx->replacements,
-        no_ass ? 0 : ctx->num_replacements, opts->ass_prune_delay * 1000.0);
+    struct mp_ass_render_opts render_opts = {
+        .replacements = ctx->replacements,
+        .num_replacements = no_ass ? 0 : ctx->num_replacements,
+        .prune_delay = opts->ass_prune_delay * 1000.0,
+        .font_scale = ctx->ass_font_scale,
+        .preserve_layout = ctx->ass_preserve_layout,
+    };
+    ASS_Image *imgs = mp_ass_render_frame(
+        renderer, track, ts, &changed, &render_opts);
     mp_sub_packer_pack_ass(ctx->packer, &imgs, 1, changed, !converted, format, res);
 
 done:

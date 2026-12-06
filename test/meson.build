@@ -217,6 +217,14 @@ if features['libass']
     )
     test('subtitle-ass-translation', subtitle_ass_translation,
          args: files('samples/sub_translate.ass'))
+    subtitle_ass_scale = executable(
+        'subtitle-ass-scale',
+        'subtitle_ass_scale.c',
+        include_directories: incdir,
+        objects: libmpv.extract_all_objects(recursive: true),
+        dependencies: dependencies,
+    )
+    test('subtitle-ass-scale', subtitle_ass_scale)
 endif
 
 linked_list = executable('linked-list', files('linked_list.c'), include_directories: incdir)

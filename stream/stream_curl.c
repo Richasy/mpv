@@ -327,6 +327,7 @@ struct cmd {
     struct curl_ctx *ctx;
     struct priv *p;
     int64_t pos;
+    int64_t enqueued_ns;
     bool drop;
 };
 
@@ -364,7 +365,8 @@ static void unregister_handle(struct priv *p)
     p->in_handles = false;
 }
 
-static void curl_ctx_apply_network_changed(struct curl_ctx *ctx, bool force)
+static void curl_ctx_apply_network_changed(struct curl_ctx *ctx, bool force,
+                                           int64_t enqueued_ns)
 {
     if (!ctx || !ctx->multi)
         return;
@@ -386,10 +388,13 @@ static void curl_ctx_apply_network_changed(struct curl_ctx *ctx, bool force)
 
     // Explicit host network-change signal: force active non-paused HTTP handles
     // off potentially blackholed TCP sockets (e.g. silent TUN/urltest switch)
-    // instead of waiting for the full socket timeout.
+    // instead of waiting for the full socket timeout. Skip transfers that were
+    // already started after this signal was enqueued.
     for (struct priv *p = ctx->handles; p; p = p->handle_next) {
         if (p->dash_kind || p->scheme->proto != MP_CURL_PROTO_HTTP ||
             atomic_load_explicit(&p->aborted, memory_order_relaxed))
+            continue;
+        if (enqueued_ns && p->diagnostic_started > enqueued_ns)
             continue;
         p->force_fresh_connect = true;
         mp_mutex_lock(&p->mtx);
@@ -691,7 +696,7 @@ static void run_cmd(void *arg)
         start_request(c->p);
         break;
     case CMD_NETWORK_CHANGED:
-        curl_ctx_apply_network_changed(ctx, c->drop);
+        curl_ctx_apply_network_changed(ctx, c->drop, c->enqueued_ns);
         break;
     case CMD_EXIT:
         ctx->exit = true;
@@ -847,6 +852,7 @@ void mp_curl_notify_network_changed(struct mpv_global *global, bool force)
     struct cmd *c = talloc_zero(NULL, struct cmd);
     c->kind = CMD_NETWORK_CHANGED;
     c->ctx = ctx;
+    c->enqueued_ns = mp_time_ns();
     c->drop = force;
     mp_dispatch_enqueue_autofree(ctx->dispatch, run_cmd, c);
 }
@@ -2016,7 +2022,7 @@ static bool schedule_transport_retry(struct priv *p, CURLcode code,
     if (deadline && retry_at >= deadline)
         return false;
 
-    curl_ctx_apply_network_changed(p->ctx, false);
+    curl_ctx_apply_network_changed(p->ctx, false, 0);
     p->force_fresh_connect = true;
     p->retry_count++;
     p->episode_retries++;
@@ -2712,7 +2718,8 @@ static void curl_close(struct stream *s)
     }
 }
 
-static int curl_open(stream_t *s, const struct stream_open_args *args)
+static int curl_open_internal(stream_t *s, const struct stream_open_args *args,
+                              bool force_fresh_connect)
 {
     if (s->mode != STREAM_READ)
         return STREAM_UNSUPPORTED;
@@ -2806,7 +2813,7 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     if (!setup_curl(p))
         return STREAM_ERROR;
     p->in_stream_recovery = s->net_status.recovery_episode > 0;
-    if (!p->dash_kind && p->in_stream_recovery)
+    if (!p->dash_kind && (p->in_stream_recovery || force_fresh_connect))
         p->force_fresh_connect = true;
     if (s->cancel)
         mp_cancel_set_cb(s->cancel, on_cancel, p);
@@ -2932,14 +2939,19 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     return STREAM_OK;
 }
 
+static int curl_open(stream_t *s, const struct stream_open_args *args)
+{
+    return curl_open_internal(s, args, false);
+}
+
 static int curl_reconnect(struct stream *s, int64_t pos)
 {
     curl_close(s);
     talloc_free(s->priv);
     s->priv = NULL;
-    mp_curl_notify_network_changed(s->global, true);
+    mp_curl_notify_network_changed(s->global, false);
     struct stream_open_args args = {.open_offset = pos};
-    int res = curl_open(s, &args);
+    int res = curl_open_internal(s, &args, true);
     if (res != STREAM_OK) {
         curl_close(s);
         talloc_free(s->priv);

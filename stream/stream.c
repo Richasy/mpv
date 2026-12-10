@@ -1391,10 +1391,9 @@ void stream_notify_network_changed(stream_t *s)
 {
     if (!s)
         return;
-#if HAVE_LIBCURL
-    if (s->global)
-        mp_curl_notify_network_changed(s->global, true);
-#endif
+    // cmd_stream_network_changed() already notifies libcurl once before
+    // queueing demux_notify_network_changed(); avoid triggering a duplicate
+    // forced restart on transfers opened after the network change.
     stream_lru_cache_reset_connections(s->lru_cache);
     if ((s->broken || s->error != 0) && s->reconnect &&
         !mp_cancel_test(s->cancel))

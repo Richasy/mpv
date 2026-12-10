@@ -418,6 +418,14 @@ def run_case(library, backend, mode):
                     raise RuntimeError(
                         f"Expected fresh TCP socket after stream-network-changed, "
                         f"reused port {first_port}: ports={server.client_ports}")
+                restart_lines = [
+                    l for l in lines
+                    if "network changed; restarting active HTTP transfer" in l
+                ]
+                if len(restart_lines) > 1:
+                    raise RuntimeError(
+                        f"Expected at most one forced restart per stream-network-changed, "
+                        f"got {len(restart_lines)}:\n" + "\n".join(restart_lines))
 
             run_command(mpv, client, "stop")
             print(json.dumps({

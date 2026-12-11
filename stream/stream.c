@@ -915,8 +915,8 @@ int stream_try_reconnect(stream_t *s, int64_t pos)
         MP_VERBOSE(s, "reopening source at pos %" PRId64 " (attempt %d/%d)\n",
                    pos, attempt + 1, STREAM_MID_STREAM_REOPEN_ATTEMPTS);
 
-        if (s->lru_cache)
-            stream_lru_cache_prepare_reconnect(s->lru_cache);
+        if (s->lru_cache && !stream_lru_cache_prepare_reconnect(s->lru_cache, s))
+            break;
 
         if (s->reconnect(s, pos) == STREAM_OK) {
             s->broken = false;
@@ -1039,8 +1039,8 @@ static int stream_read_unbuffered_impl(stream_t *s, void *buf, int len)
                 s->pos, s->error, attempt + 1,
                 STREAM_MID_STREAM_REOPEN_ATTEMPTS);
 
-        if (s->lru_cache)
-            stream_lru_cache_prepare_reconnect(s->lru_cache);
+        if (s->lru_cache && !stream_lru_cache_prepare_reconnect(s->lru_cache, s))
+            break;
 
         if (s->reconnect(s, s->pos) != STREAM_OK) {
             // Backend priv is torn down cleanly; keep retrying remaining
@@ -1382,7 +1382,9 @@ void stream_reset_network_cursors(stream_t *s)
 {
     if (!s)
         return;
-    stream_lru_cache_reset_connections(s->lru_cache);
+    bool force_owner_restart =
+        !s->seek_closes_before_open || s->broken || s->error != 0;
+    stream_lru_cache_reset_connections(s->lru_cache, force_owner_restart);
     if (s->broken && s->reconnect && !mp_cancel_test(s->cancel))
         s->seek_recovery_pending = true;
 }
@@ -1394,7 +1396,7 @@ void stream_notify_network_changed(stream_t *s)
     // cmd_stream_network_changed() already notifies libcurl once before
     // queueing demux_notify_network_changed(); avoid triggering a duplicate
     // forced restart on transfers opened after the network change.
-    stream_lru_cache_reset_connections(s->lru_cache);
+    stream_lru_cache_reset_connections(s->lru_cache, true);
     if ((s->broken || s->error != 0) && s->reconnect &&
         !mp_cancel_test(s->cancel))
     {

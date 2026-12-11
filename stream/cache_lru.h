@@ -119,12 +119,16 @@ int stream_lru_cache_read(struct stream_lru_cache *c, struct stream *s,
 void stream_lru_cache_invalidate_backend_pos(struct stream_lru_cache *c);
 
 // Retire transports from the previous timeline without discarding cached bytes.
-// The next cache miss reopens the owner before creating further region cursors.
-void stream_lru_cache_reset_connections(struct stream_lru_cache *c);
+// When force_owner_restart is true, the next cache miss reopens the owner
+// instead of calling backend->seek(); otherwise the owner repositions in place.
+void stream_lru_cache_reset_connections(struct stream_lru_cache *c,
+                                        bool force_owner_restart);
 
 // Retain cached bytes but retire additional connections before reopening
 // the original source. Those connections may still use a stale redirect.
-void stream_lru_cache_prepare_reconnect(struct stream_lru_cache *c);
+// Waits out any extra-connection close settle window; returns false if cancelled.
+bool stream_lru_cache_prepare_reconnect(struct stream_lru_cache *c,
+                                        struct stream *s);
 
 // Record the byte position guaranteed by a successful backend reconnect.
 void stream_lru_cache_finish_reconnect(struct stream_lru_cache *c, int64_t pos);

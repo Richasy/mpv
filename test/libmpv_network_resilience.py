@@ -46,6 +46,11 @@ CASES = (
     ("lavf", "broken-seek-revival"),
     ("curl", "cache-seek-preserves-error"),
     ("curl", "network-changed-fresh-connect"),
+    ("curl", "curl-silent-stall-recovery"),
+    ("curl", "curl-trickle-stall-recovery"),
+    ("curl", "curl-continuation-header-stall-recovery"),
+    ("curl", "curl-backpressure-resets-retry-deadline"),
+    ("curl", "curl-paused-no-false-stall"),
 )
 
 
@@ -116,6 +121,7 @@ class ResilienceServer(http.server.ThreadingHTTPServer):
         self.client_ports = []
         self.allow_recovery = threading.Event()
         self.first_chunk_sent = threading.Event()
+        self.stop_stalls = threading.Event()
 
 
 class ResilienceHandler(http.server.BaseHTTPRequestHandler):
@@ -179,6 +185,7 @@ class ResilienceHandler(http.server.BaseHTTPRequestHandler):
 
         with srv.lock:
             srv.cdn_hits += 1
+            cdn_hit = srv.cdn_hits
             srv.client_ports.append(peer_port)
 
         media = srv.media
@@ -197,7 +204,21 @@ class ResilienceHandler(http.server.BaseHTTPRequestHandler):
             self._empty_status(416)
             return
 
-        keep_alive = (mode == "network-changed-fresh-connect")
+        if self.path == "/stall-cont-headers" and cdn_hit == 2:
+            # Known-seekable continuation request accepted on TCP but never sends headers.
+            deadline = time.monotonic() + 25.0
+            while not srv.stop_stalls.is_set() and time.monotonic() < deadline:
+                srv.stop_stalls.wait(0.1)
+            self.close_connection = True
+            return
+
+        keep_alive = mode in (
+            "network-changed-fresh-connect",
+            "curl-silent-stall-recovery",
+            "curl-trickle-stall-recovery",
+            "curl-continuation-header-stall-recovery",
+            "curl-backpressure-resets-retry-deadline",
+        )
         self.send_response(206 if range_header else 200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Accept-Ranges", "bytes")
@@ -215,6 +236,48 @@ class ResilienceHandler(http.server.BaseHTTPRequestHandler):
             chunk = media[start:min(end + 1, start + 131072)]
             self.wfile.write(chunk)
             self.wfile.flush()
+            self.close_connection = True
+            return
+
+        if self.path == "/stall-backpressure-twice" and cdn_hit in (1, 2):
+            # Hit 1 stalls after 64 KiB; hit 2 bursts 256 KiB into a 32 KiB
+            # ring buffer while real-time playback drains at 64 KiB/s (~4s,
+            # past network-timeout=3s), forcing multiple backpressure pauses
+            # before stalling silently a second time.
+            chunk_len = 65536 if cdn_hit == 1 else 262144
+            pos = min(end + 1, start + chunk_len)
+            self.wfile.write(media[start:pos])
+            self.wfile.flush()
+            deadline = time.monotonic() + 25.0
+            try:
+                while not srv.stop_stalls.is_set() and time.monotonic() < deadline:
+                    srv.stop_stalls.wait(0.1)
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                pass
+            self.close_connection = True
+            return
+
+        if self.path in ("/stall-silent", "/stall-trickle") and cdn_hit == 1:
+            # First request delivers an initial healthy chunk then either hangs
+            # with zero bytes or drips below curl-stall-min-speed while keeping
+            # the TCP socket open.
+            pos = min(end + 1, start + 131072)
+            self.wfile.write(media[start:pos])
+            self.wfile.flush()
+            srv.first_chunk_sent.set()
+            deadline = time.monotonic() + 25.0
+            try:
+                while not srv.stop_stalls.is_set() and time.monotonic() < deadline:
+                    if self.path == "/stall-trickle" and pos <= end:
+                        nxt = min(end + 1, pos + 256)
+                        self.wfile.write(media[pos:nxt])
+                        self.wfile.flush()
+                        pos = nxt
+                        srv.stop_stalls.wait(0.35)
+                    else:
+                        srv.stop_stalls.wait(0.1)
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                pass
             self.close_connection = True
             return
 
@@ -312,9 +375,71 @@ def run_case(library, backend, mode):
                     "curl-max-request-size": "65536",
                     "pause": "yes",
                 })
+            elif mode in ("curl-silent-stall-recovery", "curl-trickle-stall-recovery"):
+                options.update({
+                    "ao": "pcm",
+                    "ao-pcm-file": pcm_path,
+                    "ao-pcm-waveheader": "no",
+                    "audio-samplerate": "8000",
+                    "audio-channels": "mono",
+                    "audio-format": "s16",
+                    "cache": "no",
+                    "demuxer-readahead-secs": "0",
+                    "network-timeout": "20",
+                    "curl-http-keepalive": "yes",
+                    "curl-stall-timeout": "1.5",
+                    "curl-stall-min-speed": "4096",
+                    "curl-max-retries": "2",
+                })
+            elif mode == "curl-continuation-header-stall-recovery":
+                options.update({
+                    "ao": "pcm",
+                    "ao-pcm-file": pcm_path,
+                    "ao-pcm-waveheader": "no",
+                    "audio-samplerate": "8000",
+                    "audio-channels": "mono",
+                    "audio-format": "s16",
+                    "cache": "no",
+                    "demuxer-readahead-secs": "0",
+                    "network-timeout": "20",
+                    "curl-http-keepalive": "yes",
+                    "curl-max-request-size": "131072",
+                    "curl-stall-timeout": "1.5",
+                    "curl-stall-min-speed": "4096",
+                    "curl-max-retries": "2",
+                })
+            elif mode == "curl-backpressure-resets-retry-deadline":
+                options.update({
+                    "ao": "null",
+                    "demuxer-rawaudio-rate": "32000",
+                    "cache": "no",
+                    "demuxer-readahead-secs": "0",
+                    "network-timeout": "3",
+                    "curl-http-keepalive": "yes",
+                    "curl-buffer-size": "32KiB",
+                    "curl-stall-timeout": "1.0",
+                    "curl-stall-min-speed": "4096",
+                    "curl-max-retries": "2",
+                })
+            elif mode == "curl-paused-no-false-stall":
+                options.update({
+                    "ao": "pcm",
+                    "ao-pcm-file": pcm_path,
+                    "ao-pcm-waveheader": "no",
+                    "audio-samplerate": "8000",
+                    "audio-channels": "mono",
+                    "audio-format": "s16",
+                    "cache": "no",
+                    "demuxer-readahead-secs": "0",
+                    "curl-buffer-size": "32KiB",
+                    "curl-stall-timeout": "1.0",
+                    "curl-stall-min-speed": "4096",
+                    "pause": "yes",
+                })
 
             client = create_client(stack, mpv, options)
-            if mpv.mpv_request_log_messages(client, b"v") < 0:
+            log_level = b"trace" if mode == "curl-backpressure-resets-retry-deadline" else b"v"
+            if mpv.mpv_request_log_messages(client, log_level) < 0:
                 raise RuntimeError("Failed to request verbose logs")
             lines = []
             ends = []
@@ -336,7 +461,15 @@ def run_case(library, backend, mode):
                         return True
                 return False
 
-            path = "/media" if mode == "network-changed-fresh-connect" else "/origin"
+            path = {
+                "network-changed-fresh-connect": "/media",
+                "curl-silent-stall-recovery": "/stall-silent",
+                "curl-trickle-stall-recovery": "/stall-trickle",
+                "curl-continuation-header-stall-recovery": "/stall-cont-headers",
+                "curl-backpressure-resets-retry-deadline": "/stall-backpressure-twice",
+                "curl-paused-no-false-stall": "/media",
+            }.get(mode, "/origin")
+            started_at = time.monotonic()
             run_command(mpv, client, "loadfile",
                         f"http://127.0.0.1:{server.server_port}{path}")
 
@@ -427,6 +560,66 @@ def run_case(library, backend, mode):
                         f"Expected at most one forced restart per stream-network-changed, "
                         f"got {len(restart_lines)}:\n" + "\n".join(restart_lines))
 
+            elif mode in (
+                "curl-silent-stall-recovery",
+                "curl-trickle-stall-recovery",
+                "curl-continuation-header-stall-recovery",
+                "curl-backpressure-resets-retry-deadline",
+            ):
+                ok = pump(25, lambda: bool(ends))
+                elapsed = time.monotonic() - started_at
+                if not ok or ends[-1][0] != EOF:
+                    raise RuntimeError(
+                        f"{backend}/{mode} did not recover to clean EOF in {elapsed:.1f}s: ends={ends}\n"
+                        + "\n".join(lines[-30:]))
+                if mode != "curl-backpressure-resets-retry-deadline":
+                    if elapsed >= 18.0:
+                        raise RuntimeError(f"{backend}/{mode} took too long ({elapsed:.1f}s)")
+                    pcm = Path(pcm_path).read_bytes()
+                    if pcm != server.media:
+                        raise RuntimeError(
+                            f"{backend}/{mode} PCM mismatch: got {len(pcm)} expected {len(server.media)}")
+                stall_lines = [l for l in lines if "HTTP transfer stalled" in l]
+                if mode == "curl-backpressure-resets-retry-deadline":
+                    if not any("pausing curl transfer, buffer full" in l for l in lines):
+                        raise RuntimeError("Backpressure pause never occurred during healthy delivery:\n"
+                                           + "\n".join(lines[-30:]))
+                    if len(stall_lines) < 2:
+                        raise RuntimeError(f"Expected >=2 stall recoveries, got {len(stall_lines)}:\n"
+                                           + "\n".join(lines[-30:]))
+                    if any("transfer failed" in l or "reopening source" in l for l in lines):
+                        raise RuntimeError("Second stall fell through retry_deadline instead of curling fresh retry:\n"
+                                           + "\n".join(lines[-30:]))
+                else:
+                    if not stall_lines:
+                        raise RuntimeError("Expected 'HTTP transfer stalled' warning in curl logs\n"
+                                           + "\n".join(lines[-25:]))
+                if server.cdn_hits < 2 or len(set(server.client_ports)) < 2:
+                    raise RuntimeError(
+                        f"Expected fresh reconnect after stall: hits={server.cdn_hits} ports={server.client_ports}")
+                if not any("curl_request headers " in l and "retry=1 " in l and "new_connections=1 " in l for l in lines):
+                    raise RuntimeError("Expected fresh TCP connection (new_connections=1) on stall retry:\n"
+                                       + "\n".join(lines[-25:]))
+
+            elif mode == "curl-paused-no-false-stall":
+                ok = pump(5, lambda: loaded[0] and server.cdn_hits >= 1)
+                if not ok:
+                    raise RuntimeError("Initial paused load did not settle")
+                pump(2.4, lambda: False)
+                if any("HTTP transfer stalled" in l for l in lines):
+                    raise RuntimeError("Paused backpressure transfer falsely triggered stall recovery:\n"
+                                       + "\n".join(lines[-25:]))
+                if server.cdn_hits != 1:
+                    raise RuntimeError(f"Expected 1 request while paused, got {server.cdn_hits}")
+                run_command(mpv, client, "set", "pause", "no")
+                ok = pump(10, lambda: bool(ends))
+                if not ok or ends[-1][0] != EOF:
+                    raise RuntimeError(f"Unpaused playback failed to reach EOF: ends={ends}")
+                pcm = Path(pcm_path).read_bytes()
+                if pcm != server.media:
+                    raise RuntimeError(
+                        f"Paused-then-resumed PCM mismatch: got {len(pcm)} expected {len(server.media)}")
+
             run_command(mpv, client, "stop")
             print(json.dumps({
                 "backend": backend,
@@ -436,6 +629,7 @@ def run_case(library, backend, mode):
                 "cdnHits": server.cdn_hits,
             }), flush=True)
     finally:
+        server.stop_stalls.set()
         server.shutdown()
         worker.join(timeout=3)
         server.server_close()

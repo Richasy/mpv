@@ -252,7 +252,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         path = urllib.parse.urlsplit(self.path).path
         if path == "/origin/media.mp4":
+            now_mono = time.monotonic()
             with server.lock:
+                if server.settle_seek_triggered:
+                    server.post_trigger_origins.append(now_mono)
+                if (server.close_settle_s > 0
+                        and server.held.is_set()
+                        and server.last_close_at is not None
+                        and now_mono - server.last_close_at
+                        < server.close_settle_s):
+                    server.settle_violations += 1
+                    self.reply_empty(403)
+                    return
                 server.origins.append(time.time())
                 signature = len(server.origins)
             time.sleep(ORIGIN_LATENCY)
@@ -296,11 +307,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 server.header_stalled = True
                 server.held_start = start
         # Only a response that starts before the hold offset, i.e. the one
-        # the stream's own connection reads the audio from, is held there.
+        # the stream's own connection reads the audio from, is held there,
+        # unless hold_region targets a specific byte range (e.g. an extra cursor).
         hold_at = server.hold_at
         held, release = server.held, server.release
-        hold = (hold_at is not None and start < hold_at
-                and (server.hold_initial or start > 0))
+        if server.hold_region != (0, 0):
+            hold = (hold_at is not None
+                    and not server.held.is_set()
+                    and server.hold_region[0] <= start < server.hold_region[1])
+        else:
+            hold = (hold_at is not None and start < hold_at
+                    and (server.hold_initial or start > 0))
         time.sleep(CDN_LATENCY)
         self.send_response(206 if requested else 200)
         self.send_header("Content-Type", "video/mp4")
@@ -337,6 +354,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         if disconnected:
                             with server.lock:
                                 server.old_close_request_count = len(server.requests)
+                                server.last_close_at = time.monotonic()
                             self.close_connection = True
                             return
                     hold = False
@@ -363,12 +381,19 @@ class Server(http.server.ThreadingHTTPServer):
 
     def reset(self, exclusive=False, short_range=0, hold_at=None, range_mode=None,
               headers_only=False, header_prefix=0, header_region=(0, 0),
-              stall_concurrent=False, hold_initial=True):
+              stall_concurrent=False, hold_initial=True,
+              hold_region=(0, 0), close_settle_s=0.0):
         with self.lock:
             self.exclusive = exclusive
             self.short_range = short_range
             self.hold_at = hold_at
             self.hold_initial = hold_initial
+            self.hold_region = hold_region
+            self.close_settle_s = close_settle_s
+            self.last_close_at = None
+            self.settle_violations = 0
+            self.settle_seek_triggered = False
+            self.post_trigger_origins = []
             self.range_mode = range_mode
             self.headers_only = headers_only
             self.header_stalled = False
@@ -797,6 +822,11 @@ def check_headers_only(library, server, media, options=None, prefix=0):
             f"{name}: failed={len(failed)} opened={len(opened)} "
             f"tail={[(request[1], request[2]) for request in tail]}\n"
             + "\n".join(log))
+    summary = [line for line in log if "lru_cache: hits=" in line]
+    if options and (not summary or "reconnects=0" not in summary[-1]):
+        raise RuntimeError(
+            f"{name}: healthy curl owner forced reconnect after extra-cursor failure\n"
+            + "\n".join(log))
     print(f"PASS cursors/{name} "
           f"(owner recovered in {tail[1][0] - tail[0][0]:.3f}s)", flush=True)
 
@@ -902,6 +932,123 @@ def check_curl_unknown_ranges(library, media):
             print(f"PASS cursors/curl-{mode}", flush=True)
 
 
+def run_settle_seek_client(library, url, options):
+    """Open an interleaved file until a second LRU cursor is active, then seek
+    to a distant uncached offset so stream_lru_cache_reset_connections closes
+    the extra cursor and must wait its settle window before issuing the owner's
+    new request."""
+    with contextlib.ExitStack() as stack:
+        mpv = load_libmpv(stack, library)
+        client = create_client(stack, mpv, {
+            "ao": "null",
+            "sid": "1",
+            "pause": "no",
+            "untimed": "no",
+            "cache-pause": "no",
+            "demuxer-max-bytes": "64KiB",
+            "demuxer-max-back-bytes": "0",
+            "demuxer-readahead-secs": "0",
+            "stream-buffer-size": "64KiB",
+            **options,
+        })
+        lines = []
+
+        def pump_until(timeout, predicate):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                event = mpv.mpv_wait_event(client, 0.05).contents
+                if event.event_id == EVENT_LOG_MESSAGE:
+                    message = ctypes.cast(event.data, ctypes.POINTER(LogMessage)).contents
+                    text = message.text.decode("utf-8", errors="replace").rstrip()
+                    if "lru_cache:" in text or "HTTP error" in text or "reopen" in text:
+                        lines.append(text)
+                elif event.event_id == EVENT_END_FILE:
+                    end = ctypes.cast(event.data, ctypes.POINTER(EndFile)).contents
+                    if predicate == "ended":
+                        return end.reason
+                    raise RuntimeError(
+                        f"Unexpected end-file: reason={end.reason}, error={end.error}\n"
+                        + "\n".join(lines[-20:]))
+                if callable(predicate) and predicate(event):
+                    return True
+            raise TimeoutError("Timed out waiting for settle-seek stage\n"
+                               + "\n".join(lines[-20:]))
+
+        run_command(mpv, client, "loadfile", url)
+        pump_until(15, lambda _ev: any(
+            "lru_cache: opened connection" in line for line in lines))
+        if sys.stdin.readline() != "seek\n":
+            raise RuntimeError("Settle-seek fixture did not receive seek trigger")
+        run_command(mpv, client, "seek", "11", "absolute+exact")
+        pump_until(10, lambda _ev: (
+            (pos := get_property(mpv, client, "time-pos")) is not None
+            and float(pos) >= 10.5
+            and get_property(mpv, client, "seeking") == "no"))
+        run_command(mpv, client, "stop")
+        pump_until(10, "ended")
+        print(json.dumps({"log": lines}), flush=True)
+
+
+def check_timeline_seek_settle(library, server, media, options=None):
+    # Hold the subtitle cursor's response after its initial 256 KiB fetch so
+    # startup finishes with 2 active connections, and closing the extra cursor
+    # during a timeline seek records an exact server-side disconnect time;
+    # reject any /origin request arriving within 80ms with HTTP 403.
+    server.reset(
+        hold_at=media.subtitle_start + 256 * 1024,
+        hold_region=(media.subtitle_start - 64 * 1024, media.subtitle_end),
+        close_settle_s=0.08,
+    )
+    url = f"http://127.0.0.1:{server.server_port}/origin/media.mp4"
+    process = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "--settle-seek-child",
+         library, url, json.dumps(options or {})],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True)
+    try:
+        if not server.held.wait(10):
+            raise RuntimeError("timeline-seek-settle: extra cursor response was not held")
+        with server.lock:
+            server.settle_seek_triggered = True
+        output, error = process.communicate("seek\n", timeout=20)
+    finally:
+        server.release.set()
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    if process.returncode:
+        raise RuntimeError(f"timeline-seek-settle: {output}{error}")
+    report = json.loads(output.strip().splitlines()[-1])
+    lines = report["log"]
+    with server.lock:
+        violations = server.settle_violations
+        last_close_at = server.last_close_at
+        post_origins = list(server.post_trigger_origins)
+    if violations:
+        raise RuntimeError(
+            f"timeline-seek-settle: {violations} request(s) violated 80ms close settle\n"
+            + "\n".join(lines))
+    if last_close_at is None or not post_origins:
+        raise RuntimeError(
+            f"timeline-seek-settle: missing close/origin evidence "
+            f"(last_close_at={last_close_at}, post_origins={post_origins})\n"
+            + "\n".join(lines))
+    delta = post_origins[0] - last_close_at
+    if delta < 0.08:
+        raise RuntimeError(
+            f"timeline-seek-settle: first post-seek origin arrived {delta:.3f}s "
+            f"after extra cursor close (< 0.08s)\n" + "\n".join(lines))
+    if not any("timeline seek retires 2 region connections" in line for line in lines):
+        raise RuntimeError("timeline-seek-settle: did not retire 2 connections\n"
+                           + "\n".join(lines))
+    summary = [line for line in lines if "lru_cache: hits=" in line]
+    if options and (not summary or "reconnects=0" not in summary[-1]):
+        raise RuntimeError("timeline-seek-settle-curl: healthy curl seek forced reconnect\n"
+                           + "\n".join(lines))
+    backend = "curl" if options else "lavf"
+    print(f"PASS cursors/timeline-seek-settle-{backend}", flush=True)
+
+
 def check_curl_cancel(library, server, media):
     server.reset(hold_at=media.audio_start + HOLD_AFTER, hold_initial=False)
     url = f"http://127.0.0.1:{server.server_port}/origin/media.mp4"
@@ -958,10 +1105,12 @@ def main(library):
         check_headers_only(library, server, media)
         check_headers_only(library, server, media, prefix=1)
         check_timeline_seek(library, server)
+        check_timeline_seek_settle(library, server, media)
         if curl_available(library):
             check_headers_only(library, server, media, CURL)
             check_headers_only(library, server, media, CURL, prefix=1)
             check_timeline_seek(library, server, CURL)
+            check_timeline_seek_settle(library, server, media, CURL)
             check_curl_short_range(library, server, media)
             check_curl_unknown_ranges(library, media)
             check_curl_cancel(library, server, media)
@@ -979,6 +1128,8 @@ if __name__ == "__main__":
         run_range_client(sys.argv[2], sys.argv[3], sys.argv[4])
     elif len(sys.argv) == 5 and sys.argv[1] == "--seek-child":
         run_seek_client(sys.argv[2], sys.argv[3], json.loads(sys.argv[4]))
+    elif len(sys.argv) == 5 and sys.argv[1] == "--settle-seek-child":
+        run_settle_seek_client(sys.argv[2], sys.argv[3], json.loads(sys.argv[4]))
     elif len(sys.argv) == 2:
         main(str(Path(sys.argv[1]).resolve(strict=True)))
     else:

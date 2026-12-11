@@ -6259,6 +6259,19 @@ sensitive request details.
     initial open deadline is intersected with ``--network-timeout`` without
     shortening post-open read timeouts.
 
+``--curl-stall-timeout=<seconds>``
+    Detect silent or severely throttled mid-stream HTTP transfers and restart
+    them on a fresh connection when an active, unpaused, seekable transfer
+    receives no bytes or averages below ``--curl-stall-min-speed`` over this
+    window (default: 15, range 0-600; 0 disables, and ``--network-timeout=0``
+    also disables stall timeouts). Backpressure pauses suspend the stall window
+    until consumption resumes.
+
+``--curl-stall-min-speed=<bytes>``
+    Minimum average receive rate in bytes per second required during a
+    ``--curl-stall-timeout`` window before a seekable HTTP transfer is treated
+    as stalled (default: 4096).
+
 ``--curl-buffer-size=<bytes>``
     Size of the per-stream producer-side ring buffer that decouples the
     network thread from the consumer (default: 4 MiB, minimum: 32 KiB).

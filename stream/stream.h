@@ -404,6 +404,10 @@ typedef struct stream {
     bool autoprobed : 1; // opened by the autoprobe loop, not explicitly
                          // requested, failures should stay quiet
     bool wants_lru_cache : 1; // backend opts in to byte-range LRU cache (set in open_f)
+    // True when backend->seek() tears down any active transfer before opening
+    // the new request (e.g. stream_curl). Healthy timeline seeks can then reuse
+    // backend->seek() instead of forcing a full reconnect().
+    bool seek_closes_before_open : 1;
     bool disc : 1; // small random disc reads; inherited by transport cursors
     // Set by a backend that honoured open_offset: its transport starts at
     // exactly that byte, so no seek is needed to get there.

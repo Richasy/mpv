@@ -95,6 +95,8 @@ struct curl_opts {
     double retry_delay_max;
     double connect_timeout;
     double initial_timeout;
+    double stall_timeout;
+    int64_t stall_min_speed;
     int64_t buffer_size;
     int64_t max_request_size;
 };
@@ -133,6 +135,9 @@ const struct m_sub_options curl_conf = {
         {"retry-delay-max", OPT_DOUBLE(retry_delay_max), M_RANGE(0, 600)},
         {"connect-timeout", OPT_DOUBLE(connect_timeout), M_RANGE(0, 600)},
         {"initial-timeout", OPT_DOUBLE(initial_timeout), M_RANGE(0, 600)},
+        {"stall-timeout", OPT_DOUBLE(stall_timeout), M_RANGE(0, 600)},
+        {"stall-min-speed", OPT_BYTE_SIZE(stall_min_speed),
+            M_RANGE(1, M_MAX_MEM_BYTES)},
         {"buffer-size", OPT_BYTE_SIZE(buffer_size),
             M_RANGE(2 * CURL_MAX_WRITE_SIZE, M_MAX_MEM_BYTES)},
         {"max-request-size", OPT_BYTE_SIZE(max_request_size),
@@ -151,6 +156,8 @@ const struct m_sub_options curl_conf = {
         .retry_delay_max = 30,
         .connect_timeout = 30,
         .initial_timeout = 0,
+        .stall_timeout = 15,
+        .stall_min_speed = 4096,
         .buffer_size = 4 << 20, // 4 MiB
         .max_request_size = 0,
     },
@@ -283,6 +290,10 @@ struct priv {
     bool diagnostic_body;
     int64_t diagnostic_range_start;
     int64_t diagnostic_range_total;
+    int64_t stall_window_start;
+    uint64_t stall_window_bytes;
+    uint64_t recovery_healthy_bytes;
+    bool stall_timed_out;
 
     // Probe state. Set on the curl thread read by curl_open after.
     bool probed;
@@ -529,6 +540,16 @@ static void note_request_progress(struct priv *p)
         p->diagnostic_progress + MP_TIME_S_TO_NS(15);
 }
 
+static uint64_t stall_min_healthy_bytes(struct priv *p)
+{
+    if (p->net_opts->timeout <= 0 || p->opts->stall_timeout <= 0)
+        return 1;
+    double needed = p->opts->stall_min_speed * p->opts->stall_timeout;
+    return needed >= (double)UINT64_MAX
+        ? UINT64_MAX
+        : MPMAX((uint64_t)needed, (uint64_t)1);
+}
+
 static void remove_retry(struct priv *p)
 {
     struct priv **next = &p->ctx->retries;
@@ -659,6 +680,8 @@ static void run_cmd(void *arg)
         c->p->paused = false;
         mp_mutex_unlock(&c->p->mtx);
         note_request_progress(c->p);
+        c->p->stall_window_start = c->p->diagnostic_progress;
+        c->p->stall_window_bytes = 0;
         curl_easy_pause(c->p->curl, CURLPAUSE_CONT);
         break;
     case CMD_SEEK:
@@ -1056,6 +1079,8 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
         p->paused = true;
         MP_TRACE(p, "pausing curl transfer, buffer full (%zu bytes)\n", p->count);
         mp_mutex_unlock(&p->mtx);
+        p->stall_window_start = 0;
+        p->stall_window_bytes = 0;
         return CURL_WRITEFUNC_PAUSE;
     }
 
@@ -1080,6 +1105,26 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
     mp_cond_broadcast(&p->cond);
     mp_mutex_unlock(&p->mtx);
     note_request_progress(p);
+    if (!p->stall_window_start)
+        p->stall_window_start = p->diagnostic_progress;
+    p->stall_window_bytes += bytes;
+    if (!p->dash_kind && bytes > 0) {
+        p->recovery_healthy_bytes += bytes;
+        if (p->scheme->proto == MP_CURL_PROTO_HTTP &&
+            p->probed && p->seekable && !p->stall_timed_out &&
+            !mp_prefetch_active(p->s->prefetch) &&
+            p->net_opts->timeout > 0 && p->opts->stall_timeout > 0 &&
+            (p->retry_deadline || p->retry_count) &&
+            p->recovery_healthy_bytes >= stall_min_healthy_bytes(p))
+        {
+            // Sustained healthy payload delivery renews the per-attempt
+            // backoff/deadline even when backpressure pauses split the window,
+            // while leaving the aggregate episode retry cap intact until clean
+            // completion or a seek.
+            p->retry_count = 0;
+            p->retry_deadline = 0;
+        }
+    }
     if (!p->diagnostic_body) {
         p->diagnostic_body = true;
         report_request(p, "first_body", -1);
@@ -1114,6 +1159,58 @@ static int xferinfo_callback(void *userdata, curl_off_t dl_total, curl_off_t dl_
             p->diagnostic_reports++;
             p->diagnostic_next_report = mp_time_ns() + MP_TIME_S_TO_NS(30);
             report_request(p, "pending", -1);
+        }
+    }
+    if (!p->dash_kind && p->scheme->proto == MP_CURL_PROTO_HTTP &&
+        p->probed && p->seekable &&
+        !p->reply_rejected && !p->retry_http &&
+        !mp_prefetch_active(p->s->prefetch) &&
+        p->net_opts->timeout > 0 && p->opts->stall_timeout > 0 &&
+        !atomic_load(&p->aborted))
+    {
+        mp_mutex_lock(&p->mtx);
+        bool paused = p->paused;
+        mp_mutex_unlock(&p->mtx);
+        if (paused) {
+            p->stall_window_start = 0;
+            p->stall_window_bytes = 0;
+        } else {
+            int64_t now = mp_time_ns();
+            double idle_s = MPMIN(p->opts->stall_timeout, p->net_opts->timeout);
+            int64_t idle_timeout_ns = MP_TIME_S_TO_NS(idle_s);
+            int64_t speed_window_ns = MP_TIME_S_TO_NS(p->opts->stall_timeout);
+            int64_t idle_ns = now - p->diagnostic_progress;
+            if (idle_ns >= idle_timeout_ns) {
+                p->stall_timed_out = true;
+                MP_WARN(p, "HTTP transfer stalled (0 bytes in %.1fs at offset %" PRIu64 "); "
+                        "restarting on fresh connection\n",
+                        idle_ns / 1e9, p->request_start + p->request_received);
+                return 1;
+            }
+            if (p->diagnostic_headers) {
+                if (!p->stall_window_start) {
+                    p->stall_window_start = now;
+                    p->stall_window_bytes = 0;
+                }
+                int64_t window_ns = now - p->stall_window_start;
+                if (window_ns >= speed_window_ns) {
+                    double window_s = window_ns / 1e9;
+                    double min_bytes_d = p->opts->stall_min_speed * window_s;
+                    uint64_t min_bytes = min_bytes_d >= (double)UINT64_MAX
+                        ? UINT64_MAX
+                        : (uint64_t)min_bytes_d;
+                    if (p->stall_window_bytes < min_bytes) {
+                        p->stall_timed_out = true;
+                        MP_WARN(p, "HTTP transfer stalled (%" PRIu64 " bytes in %.1fs at offset %" PRIu64 "); "
+                                "restarting on fresh connection\n",
+                                p->stall_window_bytes, window_s,
+                                p->request_start + p->request_received);
+                        return 1;
+                    }
+                    p->stall_window_start = now;
+                    p->stall_window_bytes = 0;
+                }
+            }
         }
     }
     return atomic_load_explicit(&p->aborted, memory_order_relaxed) ||
@@ -1274,6 +1371,8 @@ static void on_http_header(struct priv *p, struct bstr line)
     p->diagnostic_range_start = range_start;
     p->diagnostic_range_total = range_total;
     note_request_progress(p);
+    p->stall_window_start = p->diagnostic_progress;
+    p->stall_window_bytes = 0;
     report_request(p, "headers", -1);
 
     if (resp == 429 && p->opts->retry_http_429) {
@@ -1924,6 +2023,10 @@ static void start_request(struct priv *p)
     p->diagnostic_body = false;
     p->diagnostic_range_start = -1;
     p->diagnostic_range_total = -1;
+    p->stall_window_start = 0;
+    p->stall_window_bytes = 0;
+    p->recovery_healthy_bytes = 0;
+    p->stall_timed_out = false;
     note_request_progress(p);
     MP_INFO(p, "curl_request begin id=%"PRIu64" offset=%"PRIu64
             " ranged=%d retry=%d connect_timeout_s=%.3f"
@@ -2122,7 +2225,7 @@ static bool recover_dash_request(struct priv *p, CURLcode code)
 
 static void on_done(struct priv *p, CURLcode code)
 {
-    if (p->dash_header_timed_out && code == CURLE_ABORTED_BY_CALLBACK)
+    if ((p->dash_header_timed_out || p->stall_timed_out) && code == CURLE_ABORTED_BY_CALLBACK)
         code = CURLE_OPERATION_TIMEDOUT;
 #ifdef MPV_DASH_TEST_HOOKS
     if (p->dash_kind && p->dash.allow_loopback_http &&
@@ -2242,7 +2345,9 @@ static void on_done(struct priv *p, CURLcode code)
     // Roll completed bytes into request_start so retries and chunk
     // continuations resume at the next missing byte.
     uint64_t received = p->request_received;
-    if (received)
+    uint64_t min_healthy_bytes = p->stall_timed_out ? stall_min_healthy_bytes(p) : 1;
+    bool healthy_progress = received >= min_healthy_bytes;
+    if (healthy_progress)
         p->retry_count = 0;
     p->request_start += received;
     p->request_received = 0;
@@ -2311,7 +2416,7 @@ static void on_done(struct priv *p, CURLcode code)
     bool recoverable = !aborted && p->seekable &&
                        !mp_prefetch_active(p->s->prefetch) &&
                        is_recoverable_error(code) &&
-                       schedule_transport_retry(p, code, received);
+                       schedule_transport_retry(p, code, healthy_progress ? received : 0);
     if (recoverable)
         return;
 
@@ -2934,6 +3039,7 @@ static int curl_open_internal(stream_t *s, const struct stream_open_args *args,
     {
         s->reconnect = curl_reconnect;
         s->wants_lru_cache = true;
+        s->seek_closes_before_open = true;
     }
 
     return STREAM_OK;

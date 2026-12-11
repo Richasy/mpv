@@ -173,6 +173,7 @@ struct stream_lru_cache {
     int      extra_cursor_failures;
     bool     extra_cursors_refused;
     bool     extra_cursors_stalled;
+    int64_t  extra_close_settle_until;
     bool     restart_owner;
     bool     disabled;
     int      consecutive_failures;
@@ -357,12 +358,32 @@ static void cursor_close(struct stream_lru_cache *c, struct lru_cursor *cur)
     talloc_free(cur->cancel);
     *cur = c->cursors[c->num_cursors - 1];
     c->num_cursors--;
+    c->extra_close_settle_until =
+        mp_time_ns_add(mp_time_ns(), LRU_FALLBACK_SETTLE_S);
 }
 
 static void cursor_close_extra(struct stream_lru_cache *c)
 {
     while (c->num_cursors > 1)
         cursor_close(c, &c->cursors[c->num_cursors - 1]);
+}
+
+// Wait out the remaining settle window after closing extra connections so
+// strict servers, CDNs, and local proxies can release closed slots before
+// the next backend request is opened. Returns false if cancelled.
+static bool cursor_wait_extra_close_settle(struct stream_lru_cache *c,
+                                           struct stream *s)
+{
+    if (!c->extra_close_settle_until)
+        return !s || !mp_cancel_test(s->cancel);
+    int64_t remaining_ns = c->extra_close_settle_until - mp_time_ns();
+    c->extra_close_settle_until = 0;
+    if (remaining_ns <= 0)
+        return !s || !mp_cancel_test(s->cancel);
+    if (s && s->cancel)
+        return !mp_cancel_wait(s->cancel, MP_TIME_NS_TO_S(remaining_ns));
+    mp_sleep_ns(remaining_ns);
+    return true;
 }
 
 // The owner's backend failed while additional connections were open. A
@@ -381,15 +402,7 @@ static bool cursor_fallback(struct stream_lru_cache *c, struct stream *s,
     cursor_close_extra(c);
     c->extra_cursor_failures = LRU_EXTRA_CURSOR_FAILURES;
     c->extra_cursors_refused = true;
-    // Give remote servers and proxies time to observe the extra connection
-    // close before the owner retries a single-connection request.
-    if (s && s->cancel) {
-        if (mp_cancel_wait(s->cancel, LRU_FALLBACK_SETTLE_S))
-            return false;
-    } else {
-        mp_sleep_ns(MP_TIME_S_TO_NS(LRU_FALLBACK_SETTLE_S));
-    }
-    return true;
+    return cursor_wait_extra_close_settle(c, s);
 }
 
 // An additional connection failed while in use: close it. Once enough of
@@ -432,6 +445,8 @@ static void cursor_failed(struct stream_lru_cache *c, struct lru_cursor *cur,
 static struct lru_cursor *cursor_open(struct stream_lru_cache *c,
                                       struct stream *s, int64_t pos)
 {
+    if (!cursor_wait_extra_close_settle(c, s))
+        return NULL;
     int id = ++c->next_cursor_id;
     char name[32];
     snprintf(name, sizeof(name), "connection%d", id);
@@ -474,6 +489,8 @@ static bool cursor_reopen_owner(struct stream_lru_cache *c, struct stream *s,
                                 int64_t pos)
 {
     mp_assert(c->num_cursors == 1 && s->reconnect);
+    if (!cursor_wait_extra_close_settle(c, s))
+        return false;
     if (stream_try_reconnect(s, pos) != STREAM_OK) {
         c->disabled = true;
         MP_WARN(c, "lru_cache: owner reopen failed at pos=%" PRId64 "\n", pos);
@@ -489,8 +506,11 @@ static bool cursor_seek(struct stream_lru_cache *c, struct lru_cursor *cur,
 {
     struct stream *backend = cur->backend;
     if (is_owner(c, cur) && c->num_cursors == 1 && backend->reconnect &&
+        (!backend->seek_closes_before_open || backend->broken || backend->error != 0) &&
         c->extra_cursor_failures >= LRU_EXTRA_CURSOR_FAILURES)
         return cursor_reopen_owner(c, backend, pos);
+    if (is_owner(c, cur) && !cursor_wait_extra_close_settle(c, backend))
+        return false;
     MP_VERBOSE(c, "lru_cache: connection %d seek %" PRId64 " -> %" PRId64
                   "\n", cur->id, cur->pos, pos);
     if (!backend->seek || backend->seek(backend, pos) <= 0) {
@@ -719,14 +739,21 @@ static struct bucket_entry *fetch_at(struct stream_lru_cache *c,
         target = max_want;
 
     bool reopened = false;
+    int extra_error = 0;
     // Each retry follows the loss of one additional connection or the single
     // reopen of a dead one, so the bound only guards against surprises.
     for (int attempt = 0; attempt <= STREAM_LRU_MAX_CURSORS + 1; attempt++) {
-        if (stream_read_deadline_expired(s))
+        if (stream_read_deadline_expired(s)) {
+            if (!s->error && extra_error && !mp_cancel_test(s->cancel))
+                s->error = extra_error;
             return NULL;
+        }
         struct lru_cursor *cur = cursor_for(c, s, pos, file_size);
-        if (!cur)
+        if (!cur) {
+            if (!s->error && extra_error && !mp_cancel_test(s->cancel))
+                s->error = extra_error;
             return NULL;
+        }
         struct stream *backend = cur->backend;
 
         // Reading forward may already have produced the start of this
@@ -837,8 +864,9 @@ static struct bucket_entry *fetch_at(struct stream_lru_cache *c,
                 cursor_fallback(c, s, "read");
                 return NULL;
             }
-            // Report the error unless another connection recovers.
-            s->error = backend->error;
+            // Keep an extra cursor's failure local so a healthy owner can still
+            // seek in place on fallback; surface it only if fallback fails.
+            extra_error = backend->error;
             cursor_failed(c, cur, "read");
             continue;
         }
@@ -903,6 +931,8 @@ static struct bucket_entry *fetch_at(struct stream_lru_cache *c,
         }
         c->cursors[0].pos = pos;
     }
+    if (!s->error && extra_error && !mp_cancel_test(s->cancel))
+        s->error = extra_error;
     return NULL;
 }
 
@@ -1028,7 +1058,8 @@ void stream_lru_cache_invalidate_backend_pos(struct stream_lru_cache *c)
         c->cursors[0].pos = -1;
 }
 
-void stream_lru_cache_reset_connections(struct stream_lru_cache *c)
+void stream_lru_cache_reset_connections(struct stream_lru_cache *c,
+                                        bool force_owner_restart)
 {
     if (!c)
         return;
@@ -1040,15 +1071,17 @@ void stream_lru_cache_reset_connections(struct stream_lru_cache *c)
         c->extra_cursor_failures = 0;
     }
     c->cursors[0].pos = -1;
-    c->restart_owner = true;
+    c->restart_owner |= force_owner_restart;
 }
 
-void stream_lru_cache_prepare_reconnect(struct stream_lru_cache *c)
+bool stream_lru_cache_prepare_reconnect(struct stream_lru_cache *c,
+                                        struct stream *s)
 {
     if (!c)
-        return;
+        return !s || !mp_cancel_test(s->cancel);
     cursor_close_extra(c);
     c->cursors[0].pos = -1;
+    return cursor_wait_extra_close_settle(c, s);
 }
 
 void stream_lru_cache_finish_reconnect(struct stream_lru_cache *c, int64_t pos)

@@ -83,27 +83,62 @@ function(force_rebuild_git _name)
     get_property(stamp_dir TARGET ${_name} PROPERTY _EP_STAMP_DIR)
     get_property(source_dir TARGET ${_name} PROPERTY _EP_SOURCE_DIR)
 
-    if("${git_remote_name}" STREQUAL "" AND NOT "${git_tag}" STREQUAL "")
-        # GIT_REMOTE_NAME is not set when commit hash is specified
-        set(reset "")
-    elseif(NOT "${git_reset}" STREQUAL "")
-        set(reset "${git_reset}")
+    set(_effective_pin "")
+    if(NOT "${git_reset}" STREQUAL "")
+        set(_effective_pin "${git_reset}")
+    elseif(NOT "${git_tag}" STREQUAL "")
+        set(_effective_pin "${git_tag}")
+    endif()
+
+    set(_is_commit_pin FALSE)
+    if(NOT "${_effective_pin}" STREQUAL "")
+        string(LENGTH "${_effective_pin}" _effective_pin_len)
+        if(_effective_pin_len EQUAL 40 AND _effective_pin MATCHES "^[0-9A-Fa-f]+$")
+            set(_is_commit_pin TRUE)
+        endif()
+    endif()
+
+    if(_is_commit_pin OR NOT "${git_reset}" STREQUAL "")
+        set(_resolve_target_cmd
+"target_commit=$(git -C \"${source_dir}\" rev-parse --verify \"${_effective_pin}^{commit}\")")
+    elseif(NOT "${git_tag}" STREQUAL "")
+        set(_target_remote "${git_remote_name}")
+        if("${_target_remote}" STREQUAL "")
+            set(_target_remote "origin")
+        endif()
+        set(_resolve_target_cmd
+"if target_commit=$(git -C \"${source_dir}\" rev-parse --verify \"refs/remotes/${_target_remote}/${git_tag}^{commit}\" 2>/dev/null); then
+    :
+else
+    target_commit=$(git -C \"${source_dir}\" rev-parse --verify \"${git_tag}^{commit}\")
+fi")
     else()
-        set(reset "@{u}") # eg: origin/master
+        set(_resolve_target_cmd
+"if target_commit=$(git -C \"${source_dir}\" rev-parse --verify \"@{u}^{commit}\" 2>/dev/null); then
+    :
+else
+    target_commit=$(git -C \"${source_dir}\" rev-parse --verify \"HEAD^{commit}\")
+fi")
     endif()
 
 file(WRITE ${stamp_dir}/reset_head.sh
 "#!/bin/bash
-set -e
-if [[ ! -f \"${stamp_dir}/${_name}-patch\"  || \"${stamp_dir}/${_name}-download\" -nt \"${stamp_dir}/${_name}-patch\" || ! -f \"${stamp_dir}/HEAD\" || \"$(cat ${stamp_dir}/HEAD)\" != \"$(git -C ${source_dir} rev-parse @{u})\" ]]; then
-    git -C ${source_dir} reset --hard ${reset} -q
-    if [[ -z \"${git_reset}\" ]]; then
-        find \"${stamp_dir}\" -type f  ! -iname '*.cmake' -size 0c -delete
-        echo \"Removing ${_name} stamp files.\"
-        git -C ${source_dir} rev-parse HEAD > ${stamp_dir}/HEAD
-    fi
+set -euo pipefail
+${_resolve_target_cmd}
+stamp_head=\"\"
+if [[ -f \"${stamp_dir}/HEAD\" ]]; then
+    stamp_head=$(tr -d '\\r\\n' < \"${stamp_dir}/HEAD\")
+fi
+if [[ ! -f \"${stamp_dir}/${_name}-patch\" || \"${stamp_dir}/${_name}-download\" -nt \"${stamp_dir}/${_name}-patch\" || -z \"\${stamp_head}\" || \"\${stamp_head}\" != \"\${target_commit}\" ]]; then
+    git -C \"${source_dir}\" reset --hard \"\${target_commit}\" -q
+    find \"${stamp_dir}\" -type f ! -iname '*.cmake' -size 0c -delete
+    rm -f \"${stamp_dir}/HEAD\" \"${stamp_dir}/INSTALLED_HEAD\"
+    echo \"Removing ${_name} stamp files.\"
 else
-    git -C ${source_dir} reset --hard -q
+    git -C \"${source_dir}\" reset --hard \"\${target_commit}\" -q
+    if [[ -f \"${stamp_dir}/${_name}-install\" ]]; then
+        printf '%s\\n' \"\${target_commit}\" > \"${stamp_dir}/INSTALLED_HEAD\"
+    fi
 fi")
 file(CHMOD ${stamp_dir}/reset_head.sh 
 PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
@@ -119,15 +154,76 @@ PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_
     )
     ExternalProject_Add_StepTargets(${_name} force-update)
 
-    ExternalProject_Add_Step(${_name} write-head
-        DEPENDERS patch
-        INDEPENDENT TRUE
-        WORKING_DIRECTORY <SOURCE_DIR>
-        COMMAND bash -c "git rev-parse HEAD > ${stamp_dir}/HEAD"
-        LOG 1
-    )
+    if(_is_commit_pin OR NOT "${git_reset}" STREQUAL "")
+        set(_write_head_body
+"#!/bin/bash
+set -euo pipefail
+git -C \"${source_dir}\" reset --hard \"${_effective_pin}\" -q
+git -C \"${source_dir}\" rev-parse HEAD > \"${stamp_dir}/HEAD\"
+")
+        file(WRITE ${stamp_dir}/write_head.sh "${_write_head_body}")
+        file(CHMOD ${stamp_dir}/write_head.sh
+            PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 
-    if(EXISTS ${source_dir}/.git)
+        ExternalProject_Add_Step(${_name} write-head
+            DEPENDEES download
+            DEPENDERS patch
+            INDEPENDENT TRUE
+            WORKING_DIRECTORY <SOURCE_DIR>
+            COMMAND ${stamp_dir}/write_head.sh
+            LOG 1
+        )
+    else()
+        ExternalProject_Add_Step(${_name} write-head
+            DEPENDERS patch
+            INDEPENDENT TRUE
+            WORKING_DIRECTORY <SOURCE_DIR>
+            COMMAND bash -c "git rev-parse HEAD > ${stamp_dir}/HEAD"
+            LOG 1
+        )
+    endif()
+
+    set(_use_cached_git FALSE)
+    if(EXISTS "${source_dir}/.git")
+        set(_use_cached_git TRUE)
+        if(_is_commit_pin)
+            execute_process(
+                COMMAND git -C "${source_dir}" rev-parse --verify HEAD
+                OUTPUT_VARIABLE _cached_git_head
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+                RESULT_VARIABLE _cached_git_res
+            )
+            if(NOT _cached_git_res EQUAL 0 OR NOT "${_cached_git_head}" STREQUAL "${_effective_pin}")
+                set(_use_cached_git FALSE)
+            endif()
+        endif()
+    endif()
+
+    if(_use_cached_git)
+        if(_is_commit_pin AND EXISTS "${stamp_dir}")
+            set(_installed_git_head "")
+            if(EXISTS "${stamp_dir}/INSTALLED_HEAD")
+                file(READ "${stamp_dir}/INSTALLED_HEAD" _installed_git_head)
+                string(STRIP "${_installed_git_head}" _installed_git_head)
+            endif()
+            if(NOT "${_installed_git_head}" STREQUAL "${_effective_pin}" OR NOT EXISTS "${stamp_dir}/${_name}-install")
+                execute_process(
+                    WORKING_DIRECTORY "${stamp_dir}"
+                    COMMAND ${CMAKE_COMMAND} -E rm -f
+                        ${_name}-write-head
+                        ${_name}-patch
+                        ${_name}-configure
+                        ${_name}-force-meson-configure
+                        ${_name}-build
+                        ${_name}-install
+                        ${_name}-done
+                        ${_name}-postremovebuild
+                        INSTALLED_HEAD
+                    ERROR_QUIET
+                )
+            endif()
+        endif()
         ExternalProject_Add_Step(${_name} check-git
             DEPENDERS download
             INDEPENDENT TRUE
@@ -137,11 +233,25 @@ PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_
             LOG 1
         )
     else()
-        execute_process(
-            WORKING_DIRECTORY ${stamp_dir}
-            COMMAND ${EXEC} rm ${_name}-gitclone-lastrun.txt
-            ERROR_QUIET
-        )
+        if(EXISTS "${stamp_dir}")
+            execute_process(
+                WORKING_DIRECTORY "${stamp_dir}"
+                COMMAND ${CMAKE_COMMAND} -E rm -f
+                    ${_name}-gitclone-lastrun.txt
+                    ${_name}-download
+                    ${_name}-write-head
+                    ${_name}-patch
+                    ${_name}-configure
+                    ${_name}-force-meson-configure
+                    ${_name}-build
+                    ${_name}-install
+                    ${_name}-done
+                    ${_name}-postremovebuild
+                    HEAD
+                    INSTALLED_HEAD
+                ERROR_QUIET
+            )
+        endif()
     endif()
 endfunction()
 

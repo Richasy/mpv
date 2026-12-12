@@ -39,6 +39,7 @@ warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 err() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 
 readonly DEFAULT_FFMPEG_COMMIT=ef0aafb55ea1744df5e06f38eefae336d347c5cd
+readonly FREETYPE2_COMMIT=cee8c45a74ccf249caad9d926d0d8f11e283f5c8
 readonly DAVS2_COMMIT=21d64c8f8e36af71fc7a488cd6f789c86cdd1200
 readonly UAVS3D_COMMIT=0e20d2c291853f196c68922a264bcd8471d75b68
 readonly AVS_PATCH_COMMIT=6788d317a3a67c44f799d02c4ff83f95d6b10165
@@ -156,6 +157,39 @@ build() {
     rm -rf "$SRC_PACKAGES/libplacebo" 2>/dev/null || true
     rm -rf "$BUILD_DIR/packages/libplacebo-prefix/src/libplacebo-stamp" 2>/dev/null || true
     rm -rf "$BUILD_DIR/packages/libplacebo-prefix/src/libplacebo-build" 2>/dev/null || true
+
+    # FreeType is pinned past the LLP64 FT_Matrix_Check 32-bit overflow fix
+    # (c30faba496) and ULABS macro fix (05f343a64b). Verify both the shared
+    # source checkout and this architecture's build stamp so stale runner
+    # caches cannot silently ship an older FreeType on x86_64 or aarch64.
+    local cached_ft_head=""
+    if [ -d "$SRC_PACKAGES/freetype2/.git" ]; then
+        cached_ft_head=$(git -C "$SRC_PACKAGES/freetype2" rev-parse HEAD 2>/dev/null || true)
+    fi
+    if [ "$cached_ft_head" != "$FREETYPE2_COMMIT" ] ||
+       [ -n "$(git -C "$SRC_PACKAGES/freetype2" status --porcelain)" ]; then
+        log "Removing stale freetype2 source cache (found '${cached_ft_head:-none}', expected $FREETYPE2_COMMIT)..."
+        rm -rf "$SRC_PACKAGES/freetype2"
+    fi
+    local built_ft_head=""
+    if [ -f "$BUILD_DIR/packages/freetype2-prefix/src/freetype2-stamp/INSTALLED_HEAD" ]; then
+        built_ft_head=$(tr -d '\r\n' < "$BUILD_DIR/packages/freetype2-prefix/src/freetype2-stamp/INSTALLED_HEAD")
+    fi
+    if [ "$built_ft_head" != "$FREETYPE2_COMMIT" ] ||
+       [ ! -f "$BUILD_DIR/packages/freetype2-prefix/src/freetype2-stamp/freetype2-install" ] ||
+       [ ! -f "$MINGW_PREFIX/lib/libfreetype.a" ]; then
+        log "Refreshing freetype2 build/install state for $ARCH (installed '${built_ft_head:-none}', expected $FREETYPE2_COMMIT)..."
+        rm -rf "$BUILD_DIR/packages/freetype2-prefix"
+        rm -rf "$MINGW_PREFIX/include/freetype2"
+        rm -f "$MINGW_PREFIX/lib/libfreetype"* "$MINGW_PREFIX/lib/pkgconfig/freetype2.pc"
+        local ft_dep
+        for ft_dep in fontconfig libass libaribcaption libbluray subrandr; do
+            if [ -d "$SRC_PACKAGES/$ft_dep/.git" ]; then
+                git -C "$SRC_PACKAGES/$ft_dep" restore .
+            fi
+            rm -f "$BUILD_DIR/packages/${ft_dep}-prefix/src/${ft_dep}-stamp/${ft_dep}-"{patch,configure,force-meson-configure,build,install,done,postremovebuild}
+        done
+    fi
 
     # Cached HarfBuzz checkouts can predate the gpu Meson option used by this
     # build; force a fresh clone instead of reconfiguring the stale checkout.
@@ -376,6 +410,8 @@ collect() {
 
     local MPV_BUILD_COMMIT="${MPV_COMMIT:-unknown}"
     local FFMPEG_BUILD_COMMIT="unknown"
+    local FREETYPE2_BUILD_COMMIT="unknown"
+    local FREETYPE2_STAMP_COMMIT="unknown"
     local CURL_BUILD_COMMIT="unknown"
     local LIBPLACEBO_BUILD_COMMIT="unknown"
     local DAVS2_BUILD_COMMIT="unknown"
@@ -390,6 +426,12 @@ collect() {
     if git -C "$SRC_PACKAGES/ffmpeg" rev-parse HEAD >/dev/null 2>&1; then
         FFMPEG_BUILD_COMMIT=$(git -C "$SRC_PACKAGES/ffmpeg" rev-parse HEAD)
     fi
+    if git -C "$SRC_PACKAGES/freetype2" rev-parse HEAD >/dev/null 2>&1; then
+        FREETYPE2_BUILD_COMMIT=$(git -C "$SRC_PACKAGES/freetype2" rev-parse HEAD)
+    fi
+    if [ -f "$BUILD_DIR/packages/freetype2-prefix/src/freetype2-stamp/INSTALLED_HEAD" ]; then
+        FREETYPE2_STAMP_COMMIT=$(tr -d '\r\n' < "$BUILD_DIR/packages/freetype2-prefix/src/freetype2-stamp/INSTALLED_HEAD")
+    fi
     if git -C "$SRC_PACKAGES/curl" rev-parse HEAD >/dev/null 2>&1; then
         CURL_BUILD_COMMIT=$(git -C "$SRC_PACKAGES/curl" rev-parse HEAD)
     fi
@@ -401,6 +443,19 @@ collect() {
     fi
     if git -C "$SRC_PACKAGES/uavs3d" rev-parse HEAD >/dev/null 2>&1; then
         UAVS3D_BUILD_COMMIT=$(git -C "$SRC_PACKAGES/uavs3d" rev-parse HEAD)
+    fi
+    if [ "$FREETYPE2_BUILD_COMMIT" != "$FREETYPE2_COMMIT" ]; then
+        err "freetype2 source mismatch: expected $FREETYPE2_COMMIT, got $FREETYPE2_BUILD_COMMIT"
+    fi
+    if [ "$FREETYPE2_STAMP_COMMIT" != "$FREETYPE2_COMMIT" ] ||
+       [ ! -f "$BUILD_DIR/packages/freetype2-prefix/src/freetype2-stamp/freetype2-install" ]; then
+        err "freetype2 installed stamp mismatch for $ARCH: expected $FREETYPE2_COMMIT, got $FREETYPE2_STAMP_COMMIT"
+    fi
+    local FT_HEADER="$BUILD_DIR/${ARCH}-w64-mingw32/include/freetype2/freetype/freetype.h"
+    if [ ! -f "$FT_HEADER" ] ||
+       ! grep -Eq '^[[:space:]]*#define[[:space:]]+FREETYPE_MAJOR[[:space:]]+2\b' "$FT_HEADER" ||
+       ! grep -Eq '^[[:space:]]*#define[[:space:]]+FREETYPE_MINOR[[:space:]]+15\b' "$FT_HEADER"; then
+        err "freetype2 installed header check failed at $FT_HEADER (expected FreeType 2.15.x)"
     fi
     if [ "$DAVS2_BUILD_COMMIT" != "$DAVS2_COMMIT" ]; then
         err "davs2 source mismatch: expected $DAVS2_COMMIT, got $DAVS2_BUILD_COMMIT"
@@ -427,6 +482,7 @@ collect() {
     cat > "$ARCH_OUTPUT/build-info.txt" <<EOF
 mpv_commit=$MPV_BUILD_COMMIT
 ffmpeg_commit=$FFMPEG_BUILD_COMMIT
+freetype2_commit=$FREETYPE2_BUILD_COMMIT
 curl_commit=$CURL_BUILD_COMMIT
 curl_ip_preference_patch_sha256=$(sha256sum "$WINBUILD_DIR/packages/curl-0001-ip-family-preference.patch" | awk '{print $1}')
 libplacebo_commit=$LIBPLACEBO_BUILD_COMMIT

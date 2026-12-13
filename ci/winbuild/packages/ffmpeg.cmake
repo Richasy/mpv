@@ -15,7 +15,7 @@ endif()
 
 ExternalProject_Add(ffmpeg
     DEPENDS
-        amf-headers
+        ${amf_headers}
         ${nvcodec_headers}
         bzip2
         lcms2
@@ -97,10 +97,9 @@ ExternalProject_Add(ffmpeg
         --enable-libplacebo
         --enable-libaribcaption
         ${ffmpeg_cuda}
-        --enable-amf
+        ${ffmpeg_amf}
         --enable-openal
         --enable-whisper
-        --enable-opengl
         --disable-doc
         --disable-ffplay
         --disable-ffprobe

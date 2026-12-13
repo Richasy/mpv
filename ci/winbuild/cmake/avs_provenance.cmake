@@ -58,7 +58,7 @@ verify_avs_import(
     06e999884317732470a1598b9a875c98aafe202f2220ea7dce3ba25f7365d053)
 verify_avs_import(
     notices/AVS-THIRD-PARTY-NOTICES.txt
-    a7f16fee06827ab356e00366376725773164f6b834f9cee4b5cb0a324824b21e)
+    6e6dd5348a1bb260461599211f77f71a09a4258bbfb208e29c6d3d4bee4f1a47)
 verify_avs_import(
     notices/GPL-2.0.txt
     edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6)

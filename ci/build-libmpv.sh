@@ -17,7 +17,7 @@ set -e
 #   MPV_REPO      - mpv git repository URL (default: https://github.com/Richasy/mpv.git)
 #   MPV_COMMIT    - mpv git commit/branch/tag (default: master)
 #   FFMPEG_COMMIT - Richasy/FFmpeg git commit/branch/tag
-#                   (default: 72c9b4c68d1d54f85f62337c0a2a327ce3d9a082)
+#                   (default: 6b52b7cfcd46997623c449dc3a396fbe1566c39c)
 #   MPV_SRC_DIR   - path to mpv source (for copying headers)
 #   BUILD_TYPE    - 'release' (default) or 'debug'. Debug switches mpv meson
 #                   options to -Doptimization=0 -Db_lto=false -Db_ndebug=false
@@ -38,7 +38,7 @@ log() { echo -e "${GREEN}[BUILD]${NC} $1"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 err() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 
-readonly DEFAULT_FFMPEG_COMMIT=ef0aafb55ea1744df5e06f38eefae336d347c5cd
+readonly DEFAULT_FFMPEG_COMMIT=6b52b7cfcd46997623c449dc3a396fbe1566c39c
 readonly FREETYPE2_COMMIT=cee8c45a74ccf249caad9d926d0d8f11e283f5c8
 readonly DAVS2_COMMIT=21d64c8f8e36af71fc7a488cd6f789c86cdd1200
 readonly UAVS3D_COMMIT=0e20d2c291853f196c68922a264bcd8471d75b68

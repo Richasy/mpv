@@ -1073,11 +1073,11 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
 
     mp_mutex_lock(&p->mtx);
 
-    if (p->buffer_size - p->count < bytes ||
-        (mp_prefetch_active(budget) && atomic_load(&budget->ready))) {
-        // No room in the buffer. Pause the transfer and wait for the consumer.
+    bool ready = mp_prefetch_active(budget) && atomic_load(&budget->ready);
+    if (p->buffer_size - p->count < bytes || ready) {
         p->paused = true;
-        MP_TRACE(p, "pausing curl transfer, buffer full (%zu bytes)\n", p->count);
+        MP_TRACE(p, "pausing curl transfer, %s (%zu bytes)\n",
+                 ready ? "prefetch ready" : "buffer full", p->count);
         mp_mutex_unlock(&p->mtx);
         p->stall_window_start = 0;
         p->stall_window_bytes = 0;
@@ -1693,15 +1693,24 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
     if (mp_prefetch_active(budget) && bstr_startswith0(line, "HTTP/")) {
         bstr status = bstr_cut(line, bstrchr(line, ' ') + 1);
         int code = bstrtoll(status, NULL, 10);
-        bool redirect = code >= 300 && code < 400;
-        if ((redirect && atomic_load(&budget->requests) >= budget->max_requests) ||
-            (code >= 200 && code < 300 && code != 206))
-        {
+        if (code >= 200 && code < 300 && code != 206) {
             atomic_store(&budget->failed, true);
             return CURL_WRITEFUNC_ERROR;
         }
-        if (redirect)
-            atomic_fetch_add(&budget->requests, 1);
+        if (code >= 300 && code < 400) {
+            // A redirect per range is common on a CDN. Keep the old limit of
+            // three hops on any one chain as well as a shared limit for all
+            // range requests and LRU cursors.
+            long followed = 0;
+            curl_easy_getinfo(p->curl, CURLINFO_REDIRECT_COUNT, &followed);
+            if (followed >= 3 ||
+                atomic_load(&budget->redirects) >= budget->max_redirects)
+            {
+                atomic_store(&budget->failed, true);
+                return CURL_WRITEFUNC_ERROR;
+            }
+            atomic_fetch_add(&budget->redirects, 1);
+        }
     }
     switch (p->scheme->proto) {
     case MP_CURL_PROTO_HTTP:
@@ -1867,7 +1876,7 @@ static void start_request(struct priv *p)
     if (mp_prefetch_active(budget) &&
         (mp_prefetch_stopped(budget) ||
          atomic_load(&budget->bytes) >= budget->max_bytes ||
-         atomic_load(&budget->requests) >= budget->max_requests))
+         atomic_load(&budget->ranges) >= budget->max_ranges))
     {
         atomic_store(&budget->failed, true);
         request_failed(p);
@@ -1932,7 +1941,7 @@ static void start_request(struct priv *p)
         return;
     }
     if (speculative)
-        atomic_fetch_add(&budget->requests, 1);
+        atomic_fetch_add(&budget->ranges, 1);
 
     char range[64], *range_arg = NULL;
     p->dash_requested_end = INT64_MAX;
@@ -2669,6 +2678,14 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
             p->request_pending = false;
             mp_mutex_unlock(&p->mtx);
             cmd_sync(p, CMD_ADD, 0, false);
+            mp_mutex_lock(&p->mtx);
+            continue;
+        }
+        // Ready may have paused an empty ring. After adoption there is no
+        // buffered data to drain to trigger the usual low-watermark resume.
+        if (p->paused && s->prefetch && !mp_prefetch_active(s->prefetch)) {
+            mp_mutex_unlock(&p->mtx);
+            cmd_sync(p, CMD_UNPAUSE, 0, false);
             mp_mutex_lock(&p->mtx);
             continue;
         }

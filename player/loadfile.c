@@ -1364,6 +1364,15 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
     MP_THREAD_RETURN();
 }
 
+static void update_prefetch_counters(struct MPContext *mpctx)
+{
+    struct mp_prefetch_budget *budget = mpctx->open_prefetch_budget;
+    mpctx->prefetch_bytes = atomic_load(&budget->bytes);
+    // The public counter includes redirects even though they have a separate cap.
+    mpctx->prefetch_requests = atomic_load(&budget->ranges) +
+                               atomic_load(&budget->redirects);
+}
+
 static void cancel_open(struct MPContext *mpctx)
 {
     if (mpctx->open_cancel)
@@ -1376,10 +1385,8 @@ static void cancel_open(struct MPContext *mpctx)
     if (mpctx->open_res_demuxer)
         demux_cancel_and_free(mpctx->open_res_demuxer);
     mpctx->open_res_demuxer = NULL;
-    if (mpctx->open_prefetch_budget) {
-        mpctx->prefetch_bytes = atomic_load(&mpctx->open_prefetch_budget->bytes);
-        mpctx->prefetch_requests = atomic_load(&mpctx->open_prefetch_budget->requests);
-    }
+    if (mpctx->open_prefetch_budget)
+        update_prefetch_counters(mpctx);
     TA_FREEP(&mpctx->open_prefetch_budget);
     TA_FREEP(&mpctx->open_prefetch_options);
 
@@ -1471,9 +1478,10 @@ bool mp_prefetch_file(struct MPContext *mpctx, const char *url)
     struct mp_prefetch_budget *budget = talloc_zero(NULL, struct mp_prefetch_budget);
     budget->active = true;
     budget->max_bytes = 8 * 1024 * 1024;
-    budget->max_requests = 4;
+    budget->max_ranges = 4;
+    budget->max_redirects = 4;
     budget->seconds = 2;
-    budget->deadline = mp_time_ns() + MP_TIME_S_TO_NS(5);
+    budget->deadline = mp_time_ns() + MP_TIME_S_TO_NS(12);
     start_open(mpctx, (char *)url, STREAM_ORIGIN_DIRECT, true, budget);
     if (!mpctx->open_active)
         return false;
@@ -1514,8 +1522,7 @@ int mp_update_prefetch(struct MPContext *mpctx)
             mpctx->prefetch_state = 2;
         }
     }
-    mpctx->prefetch_bytes = atomic_load(&budget->bytes);
-    mpctx->prefetch_requests = atomic_load(&budget->requests);
+    update_prefetch_counters(mpctx);
     return mpctx->prefetch_state;
 }
 
@@ -1574,8 +1581,7 @@ static void open_demux_reentrant(struct MPContext *mpctx)
         mpctx->demuxer = mpctx->open_res_demuxer;
         mpctx->open_res_demuxer = NULL;
         if (mpctx->open_prefetch_budget) {
-            mpctx->prefetch_bytes = atomic_load(&mpctx->open_prefetch_budget->bytes);
-            mpctx->prefetch_requests = atomic_load(&mpctx->open_prefetch_budget->requests);
+            update_prefetch_counters(mpctx);
             demux_adopt_prefetch(mpctx->demuxer);
             talloc_steal(mpctx->demuxer->in, mpctx->open_prefetch_budget);
             mpctx->open_prefetch_budget = NULL;

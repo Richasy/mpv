@@ -45,6 +45,7 @@ struct demux_ctrl_ts_info {
 struct demux_reader_state {
     bool eof, underrun, idle;
     bool bof_cached, eof_cached;
+    bool max_bytes_reached;
     bool stream_error; // true if any read hit a fatal stream-level error
     int network_recovery_state;
     int network_recovery_attempt;

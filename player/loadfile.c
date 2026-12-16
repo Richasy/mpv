@@ -1477,11 +1477,10 @@ bool mp_prefetch_file(struct MPContext *mpctx, const char *url)
 
     struct mp_prefetch_budget *budget = talloc_zero(NULL, struct mp_prefetch_budget);
     budget->active = true;
-    budget->max_bytes = 8 * 1024 * 1024;
-    budget->max_ranges = 4;
-    budget->max_redirects = 4;
+    budget->demux_max_bytes = 64 * 1024 * 1024;
+    budget->max_bytes = 256 * 1024 * 1024;
     budget->seconds = 2;
-    budget->deadline = mp_time_ns() + MP_TIME_S_TO_NS(12);
+    budget->deadline = mp_time_ns() + MP_TIME_S_TO_NS(60);
     start_open(mpctx, (char *)url, STREAM_ORIGIN_DIRECT, true, budget);
     if (!mpctx->open_active)
         return false;
@@ -1513,13 +1512,21 @@ int mp_update_prefetch(struct MPContext *mpctx)
     if (done) {
         struct demux_reader_state state;
         demux_get_reader_state(mpctx->open_res_demuxer, &state);
-        if (state.stream_error) {
+        if (state.stream_error && !atomic_load(&budget->ready)) {
             cancel_open(mpctx);
             return mpctx->prefetch_state = 3;
         }
-        if (state.idle && state.ts_info.duration > 0) {
-            atomic_store(&budget->ready, true);
-            mpctx->prefetch_state = 2;
+        if (state.idle) {
+            bool has_media = state.ts_info.duration > 0 ||
+                             ((state.max_bytes_reached || state.eof) &&
+                              state.fw_bytes > 0);
+            if (has_media) {
+                atomic_store(&budget->ready, true);
+                mpctx->prefetch_state = 2;
+            } else if (state.eof && !atomic_load(&budget->ready)) {
+                cancel_open(mpctx);
+                return mpctx->prefetch_state = 3;
+            }
         }
     }
     update_prefetch_counters(mpctx);

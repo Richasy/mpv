@@ -2994,7 +2994,7 @@ static void update_opts(struct demuxer *demuxer)
     }
     if (mp_prefetch_active(demuxer->prefetch)) {
         in->min_secs = demuxer->prefetch->seconds;
-        in->max_bytes = MPMIN(in->max_bytes, demuxer->prefetch->max_bytes);
+        in->max_bytes = MPMIN(in->max_bytes, demuxer->prefetch->demux_max_bytes);
         in->max_bytes_bw = 0;
         in->hyst_secs = 0;
         in->hyst_bytes = 0;
@@ -3015,7 +3015,8 @@ static void update_opts(struct demuxer *demuxer)
         in->using_network_cache_opts = false;
     }
 
-    if (in->seekable_cache && opts->disk_cache && !in->cache) {
+    if (in->seekable_cache && opts->disk_cache && !in->cache &&
+        !mp_prefetch_active(demuxer->prefetch)) {
         in->cache = demux_cache_create(in->global, in->log);
         if (!in->cache)
             MP_ERR(in, "Failed to create file cache.\n");
@@ -5632,6 +5633,7 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
         }
         r->fw_bytes += get_forward_buffered_bytes(ds);
     }
+    r->max_bytes_reached = r->fw_bytes >= in->max_bytes;
     struct demux_ctrl_ts_info *ots = &r->ts_info;
     // find stream type with lowest duration and use its state
     for (int n = 0; n < STREAM_TYPE_COUNT; n++) {

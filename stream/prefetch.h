@@ -13,12 +13,10 @@ struct mp_prefetch_budget {
     atomic_bool ready;
     atomic_bool failed;
     atomic_uint_fast64_t bytes;
-    atomic_uint_fast64_t reserved_bytes;
     atomic_int ranges;
     atomic_int redirects;
+    uint64_t demux_max_bytes;
     uint64_t max_bytes;
-    int max_ranges;
-    int max_redirects;
     int64_t deadline;
     double seconds;
 };

@@ -281,6 +281,7 @@ struct priv {
     bool recovery_pending, recovery_episode_active;
 
     uint64_t diagnostic_id;
+    long prefetch_redirects_counted;
     uint64_t diagnostic_offset;
     int64_t diagnostic_started;
     int64_t diagnostic_progress;
@@ -343,6 +344,7 @@ struct cmd {
 };
 
 static void start_request(struct priv *p);
+static void defer_request(struct priv *p);
 static void on_done(struct priv *p, CURLcode code);
 static bool dash_request_stopped(struct priv *p);
 static void report_recovery(struct priv *p, int action, int reason,
@@ -412,7 +414,19 @@ static void curl_ctx_apply_network_changed(struct curl_ctx *ctx, bool force,
         bool is_paused = p->paused;
         bool is_ended = p->stream_eof || p->stream_error;
         mp_mutex_unlock(&p->mtx);
-        if (!p->active || is_paused || is_ended)
+        if (!p->active || is_ended)
+            continue;
+        if (mp_prefetch_active(p->s->prefetch)) {
+            if (atomic_load(&p->s->prefetch->ready) && p->probed && p->seekable) {
+                curl_multi_remove_handle(ctx->multi, p->curl);
+                p->active = false;
+                p->request_start += p->request_received;
+                p->request_received = 0;
+                defer_request(p);
+            }
+            continue;
+        }
+        if (is_paused)
             continue;
         if (p->probed && !p->seekable)
             continue;
@@ -469,9 +483,25 @@ static void record_http_failure(struct priv *p, long resp, int domain)
 static void defer_request(struct priv *p)
 {
     mp_mutex_lock(&p->mtx);
+    p->paused = false;
     p->request_pending = true;
     mp_cond_broadcast(&p->cond);
     mp_mutex_unlock(&p->mtx);
+}
+
+static void sync_prefetch_redirects(struct priv *p)
+{
+    struct mp_prefetch_budget *budget = p->s->prefetch;
+    if (!mp_prefetch_active(budget))
+        return;
+    long followed = 0;
+    if (curl_easy_getinfo(p->curl, CURLINFO_REDIRECT_COUNT, &followed) != CURLE_OK)
+        return;
+    if (followed > p->prefetch_redirects_counted) {
+        atomic_fetch_add(&budget->redirects,
+                         (int)(followed - p->prefetch_redirects_counted));
+        p->prefetch_redirects_counted = followed;
+    }
 }
 
 static double diagnostic_time(struct priv *p, CURLINFO info)
@@ -674,11 +704,13 @@ static void run_cmd(void *arg)
         if (dash_request_stopped(c->p))
             break;
         // The consumer freed enough buffer space. Clear the pause flag and
-        // resume the transfer.
+        // resume the transfer if it is still active.
         mp_mutex_lock(&c->p->mtx);
-        MP_TRACE(c->p, "resuming curl transfer\n");
         c->p->paused = false;
         mp_mutex_unlock(&c->p->mtx);
+        if (!c->p->active)
+            break;
+        MP_TRACE(c->p, "resuming curl transfer\n");
         note_request_progress(c->p);
         c->p->stall_window_start = c->p->diagnostic_progress;
         c->p->stall_window_bytes = 0;
@@ -1164,7 +1196,6 @@ static int xferinfo_callback(void *userdata, curl_off_t dl_total, curl_off_t dl_
     if (!p->dash_kind && p->scheme->proto == MP_CURL_PROTO_HTTP &&
         p->probed && p->seekable &&
         !p->reply_rejected && !p->retry_http &&
-        !mp_prefetch_active(p->s->prefetch) &&
         p->net_opts->timeout > 0 && p->opts->stall_timeout > 0 &&
         !atomic_load(&p->aborted))
     {
@@ -1180,11 +1211,13 @@ static int xferinfo_callback(void *userdata, curl_off_t dl_total, curl_off_t dl_
             int64_t idle_timeout_ns = MP_TIME_S_TO_NS(idle_s);
             int64_t speed_window_ns = MP_TIME_S_TO_NS(p->opts->stall_timeout);
             int64_t idle_ns = now - p->diagnostic_progress;
+            const char *action = mp_prefetch_active(p->s->prefetch)
+                ? "aborting prefetch"
+                : "restarting on fresh connection";
             if (idle_ns >= idle_timeout_ns) {
                 p->stall_timed_out = true;
-                MP_WARN(p, "HTTP transfer stalled (0 bytes in %.1fs at offset %" PRIu64 "); "
-                        "restarting on fresh connection\n",
-                        idle_ns / 1e9, p->request_start + p->request_received);
+                MP_WARN(p, "HTTP transfer stalled (0 bytes in %.1fs at offset %" PRIu64 "); %s\n",
+                        idle_ns / 1e9, p->request_start + p->request_received, action);
                 return 1;
             }
             if (p->diagnostic_headers) {
@@ -1201,10 +1234,9 @@ static int xferinfo_callback(void *userdata, curl_off_t dl_total, curl_off_t dl_
                         : (uint64_t)min_bytes_d;
                     if (p->stall_window_bytes < min_bytes) {
                         p->stall_timed_out = true;
-                        MP_WARN(p, "HTTP transfer stalled (%" PRIu64 " bytes in %.1fs at offset %" PRIu64 "); "
-                                "restarting on fresh connection\n",
+                        MP_WARN(p, "HTTP transfer stalled (%" PRIu64 " bytes in %.1fs at offset %" PRIu64 "); %s\n",
                                 p->stall_window_bytes, window_s,
-                                p->request_start + p->request_received);
+                                p->request_start + p->request_received, action);
                         return 1;
                     }
                     p->stall_window_start = now;
@@ -1361,8 +1393,14 @@ static void on_http_header(struct priv *p, struct bstr line)
 
     long resp = 0;
     curl_easy_getinfo(p->curl, CURLINFO_RESPONSE_CODE, &resp);
-    if (resp < 200 || (resp >= 300 && resp < 400))
+    sync_prefetch_redirects(p);
+    if (resp < 200)
         return;
+    if (resp >= 300 && resp < 400) {
+        const char *location = header_value(p->curl, "Location");
+        if (location && location[0])
+            return;
+    }
 
     int64_t range_start, range_end, range_total;
     parse_content_range(p->curl, &range_start, &range_end, &range_total);
@@ -1425,6 +1463,13 @@ static void on_http_header(struct priv *p, struct bstr line)
     // so byte ranges from the server don't line up with consumer offsets.
     p->seekable = !compressed && !mp_icy_active(p->icy) &&
                   (resp == 206 || accept_ranges);
+
+    if (mp_prefetch_active(p->s->prefetch) && !p->seekable) {
+        MP_VERBOSE(p, "Prefetch requires a byte-range capable HTTP server.\n");
+        p->reply_rejected = true;
+        atomic_store(&p->s->prefetch->failed, true);
+        goto done;
+    }
 
     if (p->seekable) {
         // Content-Range carries the full size on a partial response. On any
@@ -1689,29 +1734,6 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
         return bytes;
 
     struct bstr line = bstr_strip_linebreaks((bstr){buffer, bytes});
-    struct mp_prefetch_budget *budget = p->s->prefetch;
-    if (mp_prefetch_active(budget) && bstr_startswith0(line, "HTTP/")) {
-        bstr status = bstr_cut(line, bstrchr(line, ' ') + 1);
-        int code = bstrtoll(status, NULL, 10);
-        if (code >= 200 && code < 300 && code != 206) {
-            atomic_store(&budget->failed, true);
-            return CURL_WRITEFUNC_ERROR;
-        }
-        if (code >= 300 && code < 400) {
-            // A redirect per range is common on a CDN. Keep the old limit of
-            // three hops on any one chain as well as a shared limit for all
-            // range requests and LRU cursors.
-            long followed = 0;
-            curl_easy_getinfo(p->curl, CURLINFO_REDIRECT_COUNT, &followed);
-            if (followed >= 3 ||
-                atomic_load(&budget->redirects) >= budget->max_redirects)
-            {
-                atomic_store(&budget->failed, true);
-                return CURL_WRITEFUNC_ERROR;
-            }
-            atomic_fetch_add(&budget->redirects, 1);
-        }
-    }
     switch (p->scheme->proto) {
     case MP_CURL_PROTO_HTTP:
         on_http_header(p, line);
@@ -1875,8 +1897,7 @@ static void start_request(struct priv *p)
     struct mp_prefetch_budget *budget = p->s->prefetch;
     if (mp_prefetch_active(budget) &&
         (mp_prefetch_stopped(budget) ||
-         atomic_load(&budget->bytes) >= budget->max_bytes ||
-         atomic_load(&budget->ranges) >= budget->max_ranges))
+         atomic_load(&budget->bytes) >= budget->max_bytes))
     {
         atomic_store(&budget->failed, true);
         request_failed(p);
@@ -1914,20 +1935,7 @@ static void start_request(struct priv *p)
 
     bool ranged = p->dash_kind || !p->probed || p->seekable;
     bool speculative = mp_prefetch_active(budget);
-    uint64_t speculative_size = 0;
-    if (speculative) {
-        uint_fast64_t reserved = atomic_load(&budget->reserved_bytes);
-        do {
-            if (reserved >= budget->max_bytes) {
-                atomic_store(&budget->failed, true);
-                request_failed(p);
-                return;
-            }
-            speculative_size = MPMIN(2 * 1024 * 1024, budget->max_bytes - reserved);
-        } while (!atomic_compare_exchange_weak(&budget->reserved_bytes,
-                                               &reserved, reserved + speculative_size));
-    }
-    bool chunked = ranged && (p->opts->max_request_size > 0 || speculative);
+    bool chunked = ranged && p->opts->max_request_size > 0;
     bool capped = ranged && p->request_end > 0;
 
     bool past_size = p->seekable && p->content_size >= 0 && start >= p->content_size;
@@ -1948,11 +1956,7 @@ static void start_request(struct priv *p)
     if (chunked || capped) {
         uint64_t end = UINT64_MAX;
         if (chunked) {
-            uint64_t cap = speculative
-                ? speculative_size - 1
-                : p->opts->max_request_size - 1;
-            if (speculative && p->opts->max_request_size > 0)
-                cap = MPMIN(cap, p->opts->max_request_size - 1);
+            uint64_t cap = p->opts->max_request_size - 1;
             end = cap > INT64_MAX - start ? INT64_MAX : start + cap;
         }
         if (p->content_size > 0)
@@ -1983,6 +1987,7 @@ static void start_request(struct priv *p)
     }
 
     p->request_received = 0;
+    p->prefetch_redirects_counted = 0;
     p->reply_end = -1;
     p->reply_rejected = false;
     p->retry_http = false;
@@ -2250,8 +2255,26 @@ static void on_done(struct priv *p, CURLcode code)
     }
 #endif
     report_request(p, "end", code);
+    if (code != CURLE_URL_MALFORMAT && code != CURLE_UNSUPPORTED_PROTOCOL)
+        sync_prefetch_redirects(p);
     bool aborted = atomic_load_explicit(&p->aborted, memory_order_relaxed);
-    if (mp_prefetch_active(p->s->prefetch) &&
+    if (!aborted && !p->dash_kind && p->scheme->proto == MP_CURL_PROTO_HTTP &&
+        code == CURLE_OK && !p->reply_rejected && !p->diagnostic_headers)
+    {
+        long resp = 0;
+        curl_easy_getinfo(p->curl, CURLINFO_RESPONSE_CODE, &resp);
+        MP_ERR(p, "HTTP error %ld\n", resp);
+        record_http_failure(p, resp, STREAM_ERR_DOMAIN_HTTP);
+        p->reply_rejected = true;
+    }
+    bool prefetch_active = mp_prefetch_active(p->s->prefetch);
+    bool prefetch_ready_defer = prefetch_active &&
+                                atomic_load(&p->s->prefetch->ready) &&
+                                !aborted && !p->dash_kind &&
+                                p->probed && p->seekable &&
+                                !p->reply_rejected;
+    bool validated_eof = p->reply_rejected && p->finished && !p->retry_http;
+    if (prefetch_active && !prefetch_ready_defer && !validated_eof &&
         (code != CURLE_OK || p->reply_rejected || p->retry_http))
         atomic_store(&p->s->prefetch->failed, true);
 
@@ -2360,6 +2383,31 @@ static void on_done(struct priv *p, CURLcode code)
         p->retry_count = 0;
     p->request_start += received;
     p->request_received = 0;
+
+    if (prefetch_ready_defer) {
+        bool past_size = p->content_size >= 0 && p->request_start >= p->content_size;
+        bool past_end = p->request_end > 0 && p->request_start >= p->request_end;
+        if (code == CURLE_OK && (past_size || past_end)) {
+            p->finished = true;
+            mp_mutex_lock(&p->mtx);
+            p->paused = false;
+            p->stream_eof = true;
+            mp_cond_broadcast(&p->cond);
+            mp_mutex_unlock(&p->mtx);
+        } else {
+            // Preparation already reached Ready; if the peer closes the idle
+            // paused connection before adoption, defer continuation until the
+            // adopted reader demands more bytes.
+            p->retry_count = 0;
+            p->episode_retries = 0;
+            p->tls_retries = 0;
+            p->retry_deadline = 0;
+            p->recovery_episode_active = false;
+            p->force_fresh_connect = true;
+            defer_request(p);
+        }
+        return;
+    }
 
     if (p->reply_rejected && !aborted) {
         // The reply check cut the transfer short, so the curl result means
@@ -2885,8 +2933,6 @@ static int curl_open_internal(stream_t *s, const struct stream_open_args *args,
     mp_assert(p->scheme);
     p->content_size = -1;
     p->buffer_size = p->opts->buffer_size;
-    if (s->prefetch)
-        p->buffer_size = MPMIN(p->buffer_size, 256 * 1024);
     // A metadata miss often abandons this response after a few sectors.
     // Keep disc cursors responsive without downloading the default 4 MiB
     // per region before the sparse cache has requested those bytes.

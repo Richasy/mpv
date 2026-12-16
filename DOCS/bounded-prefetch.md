@@ -6,23 +6,24 @@ decoder, or advancing the playlist. The caller must only supply a direct-file
 URL whose acquisition does not start server-side transcoding.
 
 The speculative input uses the curl transport and the current network and
-demuxer options. Its budget is independent of ordinary playback: two seconds
-of demuxer readahead, at most 8 MiB of reserved HTTP response ranges, four
-range requests, and twelve seconds to become ready. Redirects have a separate
-budget of four hops across all ranges, at most three per chain. This lets a
-redirected Matroska file seek to tail metadata and back to the first cluster
-without exhausting its range requests. Retries,
-nested resources, playlists, and ordered-chapter timelines are not prepared.
-The byte-range cache shares the same budget with its additional cursors.
-Servers must honor byte ranges. TCP/TLS overhead and bytes already sent by a
-server after cancellation are not represented by the received-body counter.
+demuxer options without artificial range-count, redirect-count, or 2 MiB
+chunking limits. Demuxer readahead stops cleanly at two seconds of buffered
+media or 64 MiB of queued packets (whichever comes first; disk caching activates
+on adoption), pausing the curl transfer once ready so large high-bitrate
+Blu-ray/4K streams prepare without failing. A 256 MiB transport ceiling and a
+60-second preparation deadline (alongside normal curl stall detection and
+`curl-max-redirects`) guard against runaway or stalled inputs. Servers must
+advertise byte-range support (`206` or `200` with `Accept-Ranges: bytes`).
+Retries, nested resources, playlists, and ordered-chapter timelines are not
+prepared. If a remote server closes the idle connection or a host network
+change occurs after preparation reaches ready, the prepared demuxer stays ready
+and resumes from its byte offset on adoption.
 
 `prefetch-state` is 0 for no pending input, 1 while preparing, 2 when ready,
 and 3 after preparation failed. `prefetch-bytes` and `prefetch-requests` expose
-non-secret work counters. `prefetch-requests` still counts the total, including
-redirects (at most eight). `prefetch-adoptions` counts successful transfers into
-ordinary playback. These properties can be read without any URL or header
-disclosure.
+non-secret work counters (`prefetch-requests` includes redirects).
+`prefetch-adoptions` counts successful transfers into ordinary playback. These
+properties can be read without any URL or header disclosure.
 
 Once ready, loading the exact same URL with compatible effective options adopts
 the prepared demuxer and removes its speculative limits. A `stop` followed by

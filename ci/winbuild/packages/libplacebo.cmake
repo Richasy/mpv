@@ -1,5 +1,21 @@
 get_property(src_glad TARGET glad PROPERTY _EP_SOURCE_DIR)
 get_property(src_fast_float TARGET fast_float PROPERTY _EP_SOURCE_DIR)
+
+set(libplacebo_git_repo "https://github.com/Richasy/libplacebo.git")
+if(DEFINED ENV{LIBPLACEBO_REPO} AND NOT "$ENV{LIBPLACEBO_REPO}" STREQUAL "")
+    set(libplacebo_git_repo "$ENV{LIBPLACEBO_REPO}")
+endif()
+
+set(libplacebo_git_tag "edb10622de384b7dc899e51ad404942794914812")
+if(DEFINED ENV{LIBPLACEBO_COMMIT} AND NOT "$ENV{LIBPLACEBO_COMMIT}" STREQUAL "")
+    set(libplacebo_git_tag "$ENV{LIBPLACEBO_COMMIT}")
+endif()
+
+set(libplacebo_git_clone_flags "--filter=tree:0")
+if(libplacebo_git_repo MATCHES "^file://")
+    set(libplacebo_git_clone_flags "")
+endif()
+
 ExternalProject_Add(libplacebo
     DEPENDS
         vulkan
@@ -9,9 +25,10 @@ ExternalProject_Add(libplacebo
         glad
         fast_float
         xxhash
-    GIT_REPOSITORY https://github.com/haasn/libplacebo.git
+    GIT_REPOSITORY ${libplacebo_git_repo}
+    GIT_TAG "${libplacebo_git_tag}"
     SOURCE_DIR ${SOURCE_LOCATION}
-    GIT_CLONE_FLAGS "--filter=tree:0"
+    GIT_CLONE_FLAGS "${libplacebo_git_clone_flags}"
     GIT_SUBMODULES ""
     UPDATE_COMMAND ""
     CONFIGURE_COMMAND ""

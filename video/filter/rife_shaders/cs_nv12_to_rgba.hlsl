@@ -33,7 +33,7 @@
 
 Texture2D<float>   y_tex  : register(t0);
 Texture2D<float2>  uv_tex : register(t1);
-RWTexture2D<unorm float4> dst : register(u0);
+RWTexture2D<float4> dst   : register(u0);
 
 cbuffer Params : register(b0) {
     uint  width;       // orig_w

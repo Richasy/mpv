@@ -39,6 +39,7 @@ warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 err() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 
 readonly DEFAULT_FFMPEG_COMMIT=63619f49028ff8f828c8d18b0e45c2f9aa804768
+readonly DEFAULT_LIBPLACEBO_COMMIT=edb10622de384b7dc899e51ad404942794914812
 readonly FREETYPE2_COMMIT=cee8c45a74ccf249caad9d926d0d8f11e283f5c8
 readonly DAVS2_COMMIT=21d64c8f8e36af71fc7a488cd6f789c86cdd1200
 readonly UAVS3D_COMMIT=0e20d2c291853f196c68922a264bcd8471d75b68
@@ -62,6 +63,8 @@ WINBUILD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/winbuild"
 MPV_REPO="${MPV_REPO:-https://github.com/Richasy/mpv.git}"
 MPV_COMMIT="${MPV_COMMIT:-master}"
 export FFMPEG_COMMIT="${FFMPEG_COMMIT:-$DEFAULT_FFMPEG_COMMIT}"
+export LIBPLACEBO_REPO="${LIBPLACEBO_REPO:-https://github.com/Richasy/libplacebo.git}"
+export LIBPLACEBO_COMMIT="${LIBPLACEBO_COMMIT:-$DEFAULT_LIBPLACEBO_COMMIT}"
 # Keep the default synchronized with the Player native dependency pin.
 BUILD_TYPE="${BUILD_TYPE:-release}"
 case "$BUILD_TYPE" in

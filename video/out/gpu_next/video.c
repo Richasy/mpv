@@ -219,6 +219,9 @@ const struct m_sub_options gl_next_conf = {
 #if PL_API_VER >= 418
         {"motion-algo", OPT_CHOICE(frame_interp_algo,
             {"gather",    PL_FRAME_INTERP_GATHER},
+#ifdef PL_HAVE_FRAME_INTERP_SPLAT
+            {"splat",     PL_FRAME_INTERP_SPLAT},
+#endif
             {"visualize", PL_FRAME_INTERP_VISUALIZE})},
         {"motion-visualize", OPT_CHOICE(frame_interp_visualize,
             {"flow",      PL_MOTION_VISUALIZE_FLOW},
@@ -228,6 +231,17 @@ const struct m_sub_options gl_next_conf = {
             M_RANGE(-1, 1)},
         {"motion-trace-steps", OPT_INT(frame_interp_params.trace_steps),
             M_RANGE(0, 16)},
+#if PL_API_VER >= 420
+        {"motion-bicubic", OPT_BOOL(frame_interp_params.bicubic)},
+#endif
+#ifdef PL_HAVE_FRAME_INTERP_DEDUP
+        {"motion-dedup-threshold",
+            OPT_FLOAT(frame_interp_params.dedup_threshold), M_RANGE(0, 0.1)},
+#endif
+#ifdef PL_HAVE_FRAME_INTERP_EDGE_PROTECT
+        {"motion-edge-protect",
+            OPT_FLOAT(frame_interp_params.edge_protect), M_RANGE(0, 1)},
+#endif
         {"motion-block-size-coarse",
             OPT_INT(frame_interp_params.motion.block_size_coarse), M_RANGE(2, 64)},
         {"motion-block-size-fine",
@@ -2898,6 +2912,12 @@ static void update_render_options(struct mppl_video *p)
     if (pars->params.frame_mixer) {
         req_frames += ceilf(pars->params.frame_mixer->kernel->radius) *
                       (pars->params.skip_anti_aliasing ? 1 : 2);
+    }
+    float mix_radius = pl_frame_mix_radius(&pars->params);
+    if (mix_radius > 0) {
+        int min_req = 2 + (int)ceilf(mix_radius);
+        if (req_frames < min_req)
+            req_frames = min_req;
     }
     req_frames = MPMIN(VO_MAX_REQ_FRAMES, req_frames);
     p->req_frames = req_frames;

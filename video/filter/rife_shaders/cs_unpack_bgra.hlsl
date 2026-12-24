@@ -13,8 +13,8 @@
 //
 // Per-thread: one output pixel. 8x8 thread groups.
 
-ByteAddressBuffer        src : register(t0);
-RWTexture2D<unorm float4> dst : register(u0);
+ByteAddressBuffer   src : register(t0);
+RWTexture2D<float4> dst : register(u0);
 
 cbuffer Params : register(b0) {
     uint  pad_w;

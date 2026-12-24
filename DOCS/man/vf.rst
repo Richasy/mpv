@@ -871,6 +871,13 @@ Available mpv-only filters are:
         timesteps for each source pair. Consumers should avoid requesting an
         output rate above the active display refresh.
 
+    ``target-fps=<0-360>``
+        Continuous target output frame rate in Hz (default: 0, disabled).
+        When positive, synthesizes arbitrary fractional timesteps aligned to
+        ``1 / target-fps``, snaps timestamps within 2% of ``cur`` directly to
+        the source frame without ML inference, and passes through when source
+        FPS already meets or exceeds ``target-fps``.
+
     ``scale=<0.25-1.0>``
         Whole-frame inference-resolution scale. This is not the model's
         internal optical-flow scale. The result is bilinearly restored to the
@@ -884,8 +891,15 @@ Available mpv-only filters are:
         Bypass interpolation above either non-zero limit.
 
     ``hdr-passthrough=<yes|no>``
-        Forward PQ, HLG, and Dolby Vision frames unchanged (default: yes).
-        The current interpolation output is SDR BGRA8.
+        Forward unsupported HDR frames (Dolby Vision, unsupported color
+        matrices, or HDR frames when the native FP16 zero-copy path is
+        unavailable) unchanged (default: yes).
+
+    ``hdr-native=<yes|no>``
+        Enable native 16-bit FP16 HDR10 (PQ) and HLG interpolation on D3D11
+        P010 zero-copy frames, preserving BT.2020 primaries, PQ/HLG transfer,
+        and HDR mastering metadata (default: yes). Dolby Vision and constant-
+        luminance / ICtCp encodings still bypass when ``hdr-passthrough=yes``.
 
     ``zerocopy=<yes|no>``, ``zerocopy-output=<yes|no>``
         Use DML1 with caller-owned D3D12 tensors and shared D3D11 output

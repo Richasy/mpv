@@ -257,6 +257,8 @@ struct rife_opts {
     char *model_profile;
     int   model_padding;
     int   multiplier;
+    float target_fps;      // When > 0, synthesize arbitrary fractional timesteps
+                           // targeting this output FPS instead of integer multiplier.
     int   gpu_id;
     char *gpu_luid;
     float scale;
@@ -265,6 +267,8 @@ struct rife_opts {
     int   max_width;
     int   max_height;
     bool  hdr_passthrough;
+    bool  hdr_native;      // Enable native 16-bit FP16 HDR10/HLG (PQ/HLG) pipeline
+                           // on D3D11 P010 zero-copy frames (Dolby Vision still bypasses).
     bool  zerocopy_smoke;  // Step 5a debug: replace D3D11 input with cyan
                            // BGRA D3D11 texture from our own pool, to prove
                            // the IMGFMT_D3D11+BGRA output plumbing works.
@@ -348,6 +352,8 @@ struct priv {
     ID3D12Fence               *zc_fence;
     HANDLE                     zc_fence_event;
     UINT64                     zc_fence_value;
+    UINT64                     zc_cmd_alloc_fence_value;
+    bool                       zc_cmd_alloc_poisoned;
     IDMLDevice                *zc_dml;
 
     ID3D12Resource            *zc_in_default;     // UAV, default heap
@@ -396,6 +402,12 @@ struct priv {
     int                        zc_ring_n;
     int                        zc_ring_w, zc_ring_h;
     struct rife_zc_slot       *zc_ring;
+
+    // Native HDR10/HLG format state (decided once per session before init_session).
+    bool                       zc_hdr_mode;
+    DXGI_FORMAT                zc_in_tex_fmt;  // R8G8B8A8_UNORM or R16G16B16A16_FLOAT
+    DXGI_FORMAT                zc_out_tex_fmt; // B8G8R8A8_UNORM or R16G16B16A16_FLOAT
+    int                        zc_out_subfmt;  // IMGFMT_BGRA or IMGFMT_RGBAF16
 
     // ----- Step 5c.2a: GPU input-tensor pack via compute shader (active iff
     // opts->pack_shader). Replaces the CPU pack_rgb0 + memcpy + CopyBufferRegion
@@ -504,12 +516,16 @@ struct priv {
     uint64_t                   stats_bypassed_hdr;
     uint64_t                   stats_bypassed_size;
 
-    // Sliding-window FPS tracking. Tick once per source pair. source_fps =
-    // pairs/sec, output_fps = source_fps * multiplier (every pair emits
-    // `multiplier` frames whether RIFE inference runs or is skipped).
+    // Sliding-window FPS tracking. Tick once per source pair.
     double                     fps_window_start;
     uint64_t                   fps_window_count;
+    uint64_t                   fps_output_window_count;
     double                     fps_source_pps;
+    double                     fps_output_pps;
+
+    // Continuous output PTS cursor for arbitrary-timestep target-fps mode.
+    double                     target_next_pts;
+    bool                       target_next_pts_valid;
 
     // ---- Step 5c.3 raw-input FIFO ----
     // Pre-autoconvert raw mp_image refs queued in arrival order. When zc-out
@@ -526,13 +542,16 @@ struct priv {
     // as a passthrough D3D11 ref alongside the ring-slot midpoint.
     struct mp_image           *raw_pending;
 
-    // Last input frame kept for forming the (prev, cur) pair.
+    // Last input frame kept for forming the (prev, cur) pair, plus optional
+    // retained `cur` when a long/VFR frame interval produces more target-fps
+    // ticks than one RIFE_PENDING_Q_N batch can hold.
     struct mp_image *prev;
+    struct mp_image *pair_cur_retained;
+    struct mp_image *pair_raw_retained;
 
-    // Pending output frame queue. For Nx multiplier we emit the first
-    // midpoint immediately and queue mid_2..mid_{N-1} + cur here, draining
-    // one per process() turn before consuming new input.
-#define RIFE_PENDING_Q_N 8
+    // Pending output frame queue. Supports up to 16 outputs per source pair
+    // (e.g. 24fps -> 360Hz target-fps = 15 frames/pair with zero dropped ticks).
+#define RIFE_PENDING_Q_N 16
     struct mp_image *pending_q[RIFE_PENDING_Q_N];
     int              pending_q_head;  // pop index
     int              pending_q_tail;  // push index
@@ -824,6 +843,8 @@ static void d3d12_release(struct priv *p)
     SAFE_RELEASE(p->zc_queue);
     SAFE_RELEASE(p->zc_d3d12);
     p->zc_fence_value = 0;
+    p->zc_cmd_alloc_fence_value = 0;
+    p->zc_cmd_alloc_poisoned = false;
     p->use_zc = false;
 }
 
@@ -974,6 +995,8 @@ static bool d3d12_init(struct mp_filter *vf)
         goto fail;
     }
     p->zc_fence_value = 0;
+    p->zc_cmd_alloc_fence_value = 0;
+    p->zc_cmd_alloc_poisoned = false;
     p->zc_fence_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!p->zc_fence_event) {
         MP_ERR(vf, "RIFE zc: CreateEventW failed\n");
@@ -1330,10 +1353,12 @@ static bool pack_shader_init(struct mp_filter *vf)
     p->zc_pack_heap_stride = ID3D12Device_GetDescriptorHandleIncrementSize(
             p->zc_d3d12, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-    // Allocate per-pair input textures (R8G8B8A8_UNORM, orig_w x orig_h).
+    // Allocate per-pair input textures (RGBA8 for SDR, RGBA16F for HDR10/HLG).
     int W = p->orig_w, H = p->orig_h;
     p->zc_pack_in_tex_w = W;
     p->zc_pack_in_tex_h = H;
+    DXGI_FORMAT in_fmt = p->zc_in_tex_fmt
+        ? p->zc_in_tex_fmt : DXGI_FORMAT_R8G8B8A8_UNORM;
 
     D3D12_HEAP_PROPERTIES default_heap = { .Type = D3D12_HEAP_TYPE_DEFAULT };
     D3D12_HEAP_PROPERTIES upload_heap  = { .Type = D3D12_HEAP_TYPE_UPLOAD };
@@ -1341,7 +1366,7 @@ static bool pack_shader_init(struct mp_filter *vf)
         .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         .Alignment = 0,
         .Width = W, .Height = H, .DepthOrArraySize = 1, .MipLevels = 1,
-        .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .Format = in_fmt,
         .SampleDesc = { .Count = 1 },
         .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
         // ALLOW_UAV is required so the Step 5c.4 NV12-input compute path
@@ -1408,7 +1433,7 @@ static bool pack_shader_init(struct mp_filter *vf)
             p->zc_pack_heap, &heap_cpu);
 
     D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {
-        .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .Format = in_fmt,
         .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         .Texture2D = { .MostDetailedMip = 0, .MipLevels = 1,
@@ -1676,12 +1701,14 @@ static bool unpack_shader_init(struct mp_filter *vf)
     ID3D12Device_CreateShaderResourceView(p->zc_d3d12, p->zc_out_default,
             &sv, cpu_base);
 
-    // [1..N] UAV per slot (DXGI_FORMAT_B8G8R8A8_UNORM Texture2D).
+    // [1..N] UAV per slot (BGRA8 for SDR, RGBA16F for HDR10/HLG).
+    DXGI_FORMAT out_fmt = p->zc_out_tex_fmt
+        ? p->zc_out_tex_fmt : DXGI_FORMAT_B8G8R8A8_UNORM;
     for (int i = 0; i < p->zc_ring_n; i++) {
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = cpu_base;
         cpu.ptr += (size_t)(i + 1) * p->zc_unpack_heap_stride;
         D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {
-            .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+            .Format = out_fmt,
             .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D,
             .Texture2D = { .MipSlice = 0, .PlaneSlice = 0 },
         };
@@ -1690,8 +1717,9 @@ static bool unpack_shader_init(struct mp_filter *vf)
     }
 
     p->use_unpack_shader = true;
-    MP_INFO(vf, "RIFE unpack-shader: ready (out %dx%d BGRA, ring=%d)\n",
-            p->zc_ring_w, p->zc_ring_h, p->zc_ring_n);
+    MP_INFO(vf, "RIFE unpack-shader: ready (out %dx%d %s, ring=%d)\n",
+            p->zc_ring_w, p->zc_ring_h,
+            p->zc_hdr_mode ? "RGBA16F HDR" : "BGRA", p->zc_ring_n);
     return true;
 }
 
@@ -1821,9 +1849,14 @@ static bool copy_shader_init(struct mp_filter *vf)
     p->zc_copy_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(
             p->zc_copy_heap, &cpu_base);
 
-    // [0] SRV Texture2D over zc_pack_in_tex_cur (R8G8B8A8_UNORM).
+    DXGI_FORMAT in_fmt = p->zc_in_tex_fmt
+        ? p->zc_in_tex_fmt : DXGI_FORMAT_R8G8B8A8_UNORM;
+    DXGI_FORMAT out_fmt = p->zc_out_tex_fmt
+        ? p->zc_out_tex_fmt : DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    // [0] SRV Texture2D over zc_pack_in_tex_cur.
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {
-        .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .Format = in_fmt,
         .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         .Texture2D = { .MostDetailedMip = 0, .MipLevels = 1,
@@ -1832,12 +1865,12 @@ static bool copy_shader_init(struct mp_filter *vf)
     ID3D12Device_CreateShaderResourceView(p->zc_d3d12,
             p->zc_pack_in_tex_cur, &sv, cpu_base);
 
-    // [1..N] UAV per slot (B8G8R8A8_UNORM Texture2D).
+    // [1..N] UAV per slot.
     for (int i = 0; i < p->zc_ring_n; i++) {
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = cpu_base;
         cpu.ptr += (size_t)(i + 1) * p->zc_copy_heap_stride;
         D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {
-            .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+            .Format = out_fmt,
             .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D,
             .Texture2D = { .MipSlice = 0, .PlaneSlice = 0 },
         };
@@ -1846,8 +1879,10 @@ static bool copy_shader_init(struct mp_filter *vf)
     }
 
     p->use_copy_shader = true;
-    MP_INFO(vf, "RIFE copy-shader: ready (cur-source %dx%d RGBA -> BGRA, "
-                "ring=%d)\n", p->orig_w, p->orig_h, p->zc_ring_n);
+    MP_INFO(vf, "RIFE copy-shader: ready (cur-source %dx%d %s, ring=%d)\n",
+            p->orig_w, p->orig_h,
+            p->zc_hdr_mode ? "RGBA16F -> RGBA16F" : "RGBA -> BGRA",
+            p->zc_ring_n);
     return true;
 }
 
@@ -2164,8 +2199,10 @@ static bool nv12_input_init(struct mp_filter *vf, int W, int H, int subfmt)
                 p->nv12_stage_d12[i], &uv_srv, h);
         h.ptr += p->zc_n2r_heap_stride;
 
+        DXGI_FORMAT in_fmt = p->zc_in_tex_fmt
+            ? p->zc_in_tex_fmt : DXGI_FORMAT_R8G8B8A8_UNORM;
         D3D12_UNORDERED_ACCESS_VIEW_DESC uv_uav = {
-            .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .Format = in_fmt,
             .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D,
             .Texture2D = { .MipSlice = 0, .PlaneSlice = 0 },
         };
@@ -2180,7 +2217,8 @@ static bool nv12_input_init(struct mp_filter *vf, int W, int H, int subfmt)
     p->nv12_h = H;
     p->nv12_subfmt = subfmt;
     MP_INFO(vf, "RIFE NV12-input: ready (%dx%d shared %s staging x2 "
-                "+ cs_nv12_to_rgba)\n", W, H, fmt_name);
+                "+ cs_nv12_to_rgba -> %s)\n", W, H, fmt_name,
+            p->zc_hdr_mode ? "RGBA16F" : "RGBA8");
     return true;
 
 fail:
@@ -2189,14 +2227,25 @@ fail:
 }
 
 // Compute YUV->RGB matrix + offsets for the given mp_image params. Falls
-// back to BT.709 limited range if the params are unset/unknown.
-static void nv12_compute_yuv_matrix(struct mp_image *src, float m[12])
+// back to BT.709 limited range if the params are unset/unknown. Handles both
+// 8-bit NV12 (R8_UNORM) and 10-bit P010 (top 10 bits of R16_UNORM: val10<<6)
+// accurately so HDR10 PQ/HLG black floor, peak white, and neutral chroma are
+// preserved without shift.
+static void nv12_compute_yuv_matrix(struct mp_image *src, float m[12],
+                                    float *out_yo, float *out_co)
 {
-    // Default: BT.709 limited (most modern HD content).
     enum pl_color_system sys = src->params.repr.sys;
     enum pl_color_levels lvl = src->params.repr.levels;
-    if (sys == PL_COLOR_SYSTEM_UNKNOWN)
-        sys = PL_COLOR_SYSTEM_BT_709;
+    if (sys == PL_COLOR_SYSTEM_UNKNOWN) {
+        if (src->params.color.primaries == PL_COLOR_PRIM_BT_2020 ||
+            src->params.color.transfer == PL_COLOR_TRC_PQ ||
+            src->params.color.transfer == PL_COLOR_TRC_HLG)
+        {
+            sys = PL_COLOR_SYSTEM_BT_2020_NC;
+        } else {
+            sys = PL_COLOR_SYSTEM_BT_709;
+        }
+    }
     if (lvl == PL_COLOR_LEVELS_UNKNOWN)
         lvl = PL_COLOR_LEVELS_LIMITED;
 
@@ -2214,11 +2263,21 @@ static void nv12_compute_yuv_matrix(struct mp_image *src, float m[12])
     }
     float Kg = 1.0f - Kr - Kb;
 
-    // Range scaling. Limited: Y in [16/255, 235/255], C in [16/255, 240/255],
-    // both with chroma centered on 128/255. Full: Y in [0, 1], C in [0, 1]
-    // with chroma centered on 128/255 (NV12 stores UV as unsigned).
+    // Exact range scaling for 8-bit NV12 vs 10-bit MSB-aligned P010.
+    bool is_p010 = (src->params.hw_subfmt == IMGFMT_P010);
     float yo, co, ys, cs;
-    if (lvl == PL_COLOR_LEVELS_FULL) {
+    if (is_p010) {
+        co = (512.0f * 64.0f) / 65535.0f; // 32768 / 65535
+        if (lvl == PL_COLOR_LEVELS_FULL) {
+            yo = 0.0f;
+            ys = 65535.0f / (1023.0f * 64.0f);
+            cs = 65535.0f / (1023.0f * 64.0f);
+        } else {
+            yo = (64.0f * 64.0f) / 65535.0f;           // 4096 / 65535
+            ys = 65535.0f / ((940.0f - 64.0f) * 64.0f); // 65535 / 56064
+            cs = 65535.0f / ((960.0f - 64.0f) * 64.0f); // 65535 / 57344
+        }
+    } else if (lvl == PL_COLOR_LEVELS_FULL) {
         yo = 0.0f;     ys = 1.0f;
         co = 128.0f / 255.0f; cs = 1.0f;
     } else {
@@ -2242,8 +2301,8 @@ static void nv12_compute_yuv_matrix(struct mp_image *src, float m[12])
     m[0] = ys;        m[1] = 0.0f;      m[2] = r_v * cs;  m[3] = 0.0f; // r row
     m[4] = ys;        m[5] = g_u * cs;  m[6] = g_v * cs;  m[7] = 0.0f; // g row
     m[8] = ys;        m[9] = b_u * cs;  m[10]= 0.0f;      m[11]= 0.0f; // b row
-    // off: written separately below by caller
-    (void)yo; (void)co;
+    if (out_yo) *out_yo = yo;
+    if (out_co) *out_co = co;
 }
 
 // Append nv12_to_rgba dispatches for both prev (slot 0) and cur (slot 1)
@@ -2289,7 +2348,8 @@ static void nv12_input_record_dispatch(struct priv *p, struct mp_image *cur)
     ID3D12GraphicsCommandList_SetPipelineState(p->zc_cmd_list, p->zc_n2r_pso);
 
     float m[12];
-    nv12_compute_yuv_matrix(cur, m);
+    float yo = 16.0f / 255.0f, co = 128.0f / 255.0f;
+    nv12_compute_yuv_matrix(cur, m, &yo, &co);
 
     UINT params[20] = {0};
     params[0] = (UINT)p->orig_w;
@@ -2299,9 +2359,6 @@ static void nv12_input_record_dispatch(struct priv *p, struct mp_image *cur)
     memcpy(&params[4],  &m[0],  sizeof(float) * 4); // m00 m01 m02 pad0
     memcpy(&params[8],  &m[4],  sizeof(float) * 4); // m10 m11 m12 pad1
     memcpy(&params[12], &m[8],  sizeof(float) * 4); // m20 m21 m22 pad2
-    enum pl_color_levels lvl = cur->params.repr.levels;
-    float yo = (lvl == PL_COLOR_LEVELS_FULL) ? 0.0f : 16.0f / 255.0f;
-    float co = 128.0f / 255.0f;
     float zerof = 0.0f;
     memcpy(&params[16], &yo, sizeof(float));
     memcpy(&params[17], &co, sizeof(float));
@@ -2535,8 +2592,10 @@ static bool frame_diff_init(struct mp_filter *vf)
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     p->zc_diff_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(p->zc_diff_heap, &h);
 
+    DXGI_FORMAT in_fmt = p->zc_in_tex_fmt
+        ? p->zc_in_tex_fmt : DXGI_FORMAT_R8G8B8A8_UNORM;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv = {
-        .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        .Format = in_fmt,
         .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
         .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         .Texture2D = { .MostDetailedMip = 0, .MipLevels = 1,
@@ -2706,10 +2765,88 @@ static float frame_diff_signal_and_read(struct mp_filter *vf)
     return (double)sad / (double)sum;
 }
 
-// Copy two upstream NV12 frames into our shared staging textures and signal
+// Ensure the previous D3D12 command submission on p->zc_cmd_alloc has retired
+// before resetting the allocator, rewriting upload buffers, or replacing
+// staging resources. Latches `zc_cmd_alloc_poisoned` on device removal,
+// signal failure, or timeout so an untracked submission can never be clobbered.
+static bool zc_wait_cmd_alloc(struct mp_filter *vf)
+{
+    struct priv *p = vf->priv;
+    if (p->zc_cmd_alloc_poisoned)
+        return false;
+    UINT64 target = p->zc_cmd_alloc_fence_value;
+    if (!target || !p->zc_fence || !p->zc_fence_event)
+        return true;
+
+    UINT64 completed = ID3D12Fence_GetCompletedValue(p->zc_fence);
+    if (completed == UINT64_MAX) {
+        MP_ERR(vf, "RIFE zc: D3D12 device removed while checking allocator fence\n");
+        p->zc_cmd_alloc_poisoned = true;
+        return false;
+    }
+    if (completed >= target)
+        return true;
+
+    int64_t deadline_ns = mp_time_ns() + 2000000000LL;
+    for (;;) {
+        HRESULT hr = ID3D12Fence_SetEventOnCompletion(
+                p->zc_fence, target, p->zc_fence_event);
+        if (FAILED(hr)) {
+            MP_ERR(vf, "RIFE zc: allocator SetEventOnCompletion hr=0x%08lx\n",
+                   (unsigned long)hr);
+            p->zc_cmd_alloc_poisoned = true;
+            return false;
+        }
+        int64_t rem_ns = deadline_ns - mp_time_ns();
+        DWORD wait_ms = rem_ns > 0 ? (DWORD)((rem_ns + 999999LL) / 1000000LL) : 0u;
+        DWORD w = WaitForSingleObject(p->zc_fence_event, wait_ms);
+        completed = ID3D12Fence_GetCompletedValue(p->zc_fence);
+        if (completed == UINT64_MAX) {
+            MP_ERR(vf, "RIFE zc: D3D12 device removed during allocator wait\n");
+            p->zc_cmd_alloc_poisoned = true;
+            return false;
+        }
+        if (completed >= target)
+            return true;
+        if (w != WAIT_OBJECT_0 || rem_ns <= 0) {
+            MP_ERR(vf, "RIFE zc: allocator fence wait failed (rc=%lu, completed=%llu < target=%llu)\n",
+                   (unsigned long)w, (unsigned long long)completed,
+                   (unsigned long long)target);
+            p->zc_cmd_alloc_poisoned = true;
+            return false;
+        }
+        // Stale auto-reset event wakeup before target completed: re-arm until
+        // completed >= target or the deadline expires.
+    }
+}
+
+// Tag the most recent ExecuteCommandLists submission on p->zc_cmd_alloc with a
+// monotonic internal D3D12 fence value. On failure, poison allocator reuse so
+// fallback paths cannot reset an untracked in-flight allocator.
+static bool zc_signal_cmd_alloc(struct mp_filter *vf)
+{
+    struct priv *p = vf->priv;
+    if (!p->zc_queue || !p->zc_fence) {
+        p->zc_cmd_alloc_poisoned = true;
+        return false;
+    }
+    p->zc_fence_value++;
+    HRESULT hr = ID3D12CommandQueue_Signal(
+            p->zc_queue, p->zc_fence, p->zc_fence_value);
+    if (FAILED(hr)) {
+        MP_ERR(vf, "RIFE zc: allocator fence signal hr=0x%08lx; disabling GPU reuse\n",
+               (unsigned long)hr);
+        p->zc_cmd_alloc_poisoned = true;
+        return false;
+    }
+    p->zc_cmd_alloc_fence_value = p->zc_fence_value;
+    return true;
+}
+
+// Copy two upstream NV12/P010 frames into our shared staging textures and signal
 // the cross-API fence so the D3D12 queue can wait on the copies before
-// dispatching cs_nv12_to_rgba. Returns the fence value to wait on (0 on
-// failure).
+// dispatching cs_nv12_to_rgba. Uses an explicit chroma-aligned visible D3D11_BOX
+// because hardware HEVC/AV1 decoder surfaces are padded to 128-pixel multiples.
 static uint64_t nv12_input_copy_and_signal(struct mp_filter *vf,
                                            struct mp_image *prev,
                                            struct mp_image *cur)
@@ -2727,12 +2864,32 @@ static uint64_t nv12_input_copy_and_signal(struct mp_filter *vf,
         return 0;
     }
 
+    D3D11_TEXTURE2D_DESC d_prev = {0}, d_cur = {0};
+    ID3D11Texture2D_GetDesc(prev_t, &d_prev);
+    ID3D11Texture2D_GetDesc(cur_t, &d_cur);
+    UINT copy_w = (UINT)(p->nv12_w & ~1);
+    UINT copy_h = (UINT)(p->nv12_h & ~1);
+    if (copy_w == 0 || copy_h == 0 ||
+        d_prev.Width < copy_w || d_prev.Height < copy_h ||
+        d_cur.Width  < copy_w || d_cur.Height  < copy_h)
+    {
+        MP_ERR(vf, "RIFE NV12-input: source surface smaller than staging "
+                   "(prev=%ux%u cur=%ux%u need=%ux%u)\n",
+               d_prev.Width, d_prev.Height, d_cur.Width, d_cur.Height,
+               copy_w, copy_h);
+        return 0;
+    }
+
+    D3D11_BOX src_box = {
+        .left = 0, .top = 0, .front = 0,
+        .right = copy_w, .bottom = copy_h, .back = 1,
+    };
     ID3D11DeviceContext_CopySubresourceRegion(p->d3d11_ctx,
             (ID3D11Resource *)p->nv12_stage_d11[0], 0, 0, 0, 0,
-            (ID3D11Resource *)prev_t, prev_s, NULL);
+            (ID3D11Resource *)prev_t, prev_s, &src_box);
     ID3D11DeviceContext_CopySubresourceRegion(p->d3d11_ctx,
             (ID3D11Resource *)p->nv12_stage_d11[1], 0, 0, 0, 0,
-            (ID3D11Resource *)cur_t, cur_s, NULL);
+            (ID3D11Resource *)cur_t, cur_s, &src_box);
 
     uint64_t v = atomic_fetch_add(&p->zc_xfence_value, 1) + 1;
     HRESULT hr = ID3D11DeviceContext4_Signal(p->zc_d3d11_ctx4,
@@ -2746,27 +2903,46 @@ static uint64_t nv12_input_copy_and_signal(struct mp_filter *vf,
     return v;
 }
 
-// Stand-alone helper for the first frame (and post-seek), where we want
-// to project cur into a ring slot but no ML run is happening. Resets the
-// command list, uploads cur into tex_cur, dispatches copy_shader, signals
-// the cross-fence and arms a D3D11 Wait so downstream sees a complete
-// BGRA slot. Returns true on success.
+// Stand-alone helper for the first frame (and post-seek / zero-ML target-fps
+// passthrough), where we want to project cur into a ring slot without an ML
+// run. Supports both native D3D11 NV12/P010 GPU import and CPU RGB0 upload.
 static bool cur_only_to_slot(struct mp_filter *vf,
                              struct mp_image *cur,
                              struct rife_zc_slot *slot,
                              uint64_t *out_xfence_v)
 {
     struct priv *p = vf->priv;
-    if (!p->use_copy_shader || !p->zc_d3d12 || !p->zc_pack_in_tex_cur ||
-        !p->zc_pack_upload_cur || !p->zc_pack_upload_cur_ptr || !slot)
+    if (!p->use_copy_shader || !p->zc_d3d12 || !p->zc_pack_in_tex_cur || !slot)
+        return false;
+
+    bool is_d3d11_yuv = (cur->imgfmt == IMGFMT_D3D11 &&
+                         (cur->params.hw_subfmt == IMGFMT_NV12 ||
+                          cur->params.hw_subfmt == IMGFMT_P010));
+    // Wait for prior D3D12 submission BEFORE replacing staging resources,
+    // modifying upload buffers, or resetting the command allocator.
+    if (!zc_wait_cmd_alloc(vf))
+        return false;
+
+    if (is_d3d11_yuv) {
+        if (!p->opts->nv12_input)
+            return false;
+        if (!p->use_nv12_input || p->nv12_subfmt != cur->params.hw_subfmt) {
+            if (!nv12_input_init(vf, p->orig_w, p->orig_h,
+                                 cur->params.hw_subfmt))
+                return false;
+        }
+    } else if (cur->imgfmt != IMGFMT_RGB0 || p->zc_hdr_mode ||
+               !p->zc_pack_upload_cur || !p->zc_pack_upload_cur_ptr)
     {
         return false;
     }
 
-    pack_shader_stage(p->zc_pack_upload_cur_ptr,
-                      p->zc_pack_upload_row_pitch,
-                      cur->planes[0], cur->stride[0],
-                      p->orig_w, p->orig_h);
+    if (!is_d3d11_yuv) {
+        pack_shader_stage(p->zc_pack_upload_cur_ptr,
+                          p->zc_pack_upload_row_pitch,
+                          cur->planes[0], cur->stride[0],
+                          p->orig_w, p->orig_h);
+    }
 
     HRESULT hr = ID3D12CommandAllocator_Reset(p->zc_cmd_alloc);
     if (FAILED(hr)) {
@@ -2779,25 +2955,30 @@ static bool cur_only_to_slot(struct mp_filter *vf,
         return false;
     }
 
-    D3D12_TEXTURE_COPY_LOCATION src = {
-        .pResource = p->zc_pack_upload_cur,
-        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        .PlacedFootprint = {
-            .Offset = 0,
-            .Footprint = {
-                .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
-                .Width = p->orig_w, .Height = p->orig_h, .Depth = 1,
-                .RowPitch = (UINT)p->zc_pack_upload_row_pitch,
+    uint64_t v_in = 0;
+    if (is_d3d11_yuv) {
+        nv12_input_record_dispatch(p, cur);
+    } else {
+        D3D12_TEXTURE_COPY_LOCATION src = {
+            .pResource = p->zc_pack_upload_cur,
+            .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            .PlacedFootprint = {
+                .Offset = 0,
+                .Footprint = {
+                    .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                    .Width = p->orig_w, .Height = p->orig_h, .Depth = 1,
+                    .RowPitch = (UINT)p->zc_pack_upload_row_pitch,
+                },
             },
-        },
-    };
-    D3D12_TEXTURE_COPY_LOCATION dst = {
-        .pResource = p->zc_pack_in_tex_cur,
-        .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        .SubresourceIndex = 0,
-    };
-    ID3D12GraphicsCommandList_CopyTextureRegion(p->zc_cmd_list, &dst,
-            0, 0, 0, &src, NULL);
+        };
+        D3D12_TEXTURE_COPY_LOCATION dst = {
+            .pResource = p->zc_pack_in_tex_cur,
+            .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            .SubresourceIndex = 0,
+        };
+        ID3D12GraphicsCommandList_CopyTextureRegion(p->zc_cmd_list, &dst,
+                0, 0, 0, &src, NULL);
+    }
 
     copy_shader_record(p, slot);
 
@@ -2806,8 +2987,21 @@ static bool cur_only_to_slot(struct mp_filter *vf,
         MP_ERR(vf, "RIFE cur-only: cmdlist close hr=0x%08lx\n", (unsigned long)hr);
         return false;
     }
+    if (is_d3d11_yuv) {
+        v_in = nv12_input_copy_and_signal(vf, cur, cur);
+        if (!v_in)
+            return false;
+        hr = ID3D12CommandQueue_Wait(p->zc_queue, p->zc_xfence_d3d12, v_in);
+        if (FAILED(hr)) {
+            MP_ERR(vf, "RIFE cur-only: D3D12 Wait hr=0x%08lx\n",
+                   (unsigned long)hr);
+            return false;
+        }
+    }
     ID3D12CommandList *lists[] = { (ID3D12CommandList *)p->zc_cmd_list };
     ID3D12CommandQueue_ExecuteCommandLists(p->zc_queue, 1, lists);
+    if (!zc_signal_cmd_alloc(vf))
+        return false;
 
     uint64_t v = atomic_fetch_add(&p->zc_xfence_value, 1) + 1;
     hr = ID3D12CommandQueue_Signal(p->zc_queue, p->zc_xfence_d3d12, v);
@@ -3046,7 +3240,12 @@ static bool zc_out_init(struct mp_filter *vf, int w, int h)
     atomic_store(&p->zc_consumer_fence_value, 0);
 
     // Allocate ring + a small RTV descriptor heap (one descriptor per slot).
-    p->zc_ring_n = ZC_RING_N;
+    // Use 12 slots for SDR and <=1440p HDR to support high refresh rates
+    // (e.g. 24->165/240Hz target-fps); cap >1440p FP16 at 8 slots to bound VRAM.
+    DXGI_FORMAT out_fmt = p->zc_out_tex_fmt
+        ? p->zc_out_tex_fmt : DXGI_FORMAT_B8G8R8A8_UNORM;
+    bool large_hdr = p->zc_hdr_mode && ((int64_t)w * (int64_t)h > 2560LL * 1440LL);
+    p->zc_ring_n = large_hdr ? ZC_RING_N : RIFE_PENDING_Q_N;
     p->zc_ring_w = w;
     p->zc_ring_h = h;
     p->zc_ring = calloc(p->zc_ring_n, sizeof(*p->zc_ring));
@@ -3079,7 +3278,7 @@ static bool zc_out_init(struct mp_filter *vf, int w, int h)
         .Height = h,
         .DepthOrArraySize = 1,
         .MipLevels = 1,
-        .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+        .Format = out_fmt,
         .SampleDesc = { .Count = 1 },
         .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
         .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
@@ -3123,7 +3322,7 @@ static bool zc_out_init(struct mp_filter *vf, int w, int h)
 
         s->rtv_cpu.ptr = rtv_base.ptr + (size_t)i * p->zc_rtv_stride;
         D3D12_RENDER_TARGET_VIEW_DESC rvd = {
-            .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+            .Format = out_fmt,
             .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D,
         };
         ID3D12Device_CreateRenderTargetView(p->zc_d3d12, s->d3d12_tex,
@@ -3131,8 +3330,8 @@ static bool zc_out_init(struct mp_filter *vf, int w, int h)
     }
 
     p->use_zc_out = true;
-    MP_INFO(vf, "RIFE zc-out: shared ring ready (%d slots, %dx%d BGRA)\n",
-            p->zc_ring_n, w, h);
+    MP_INFO(vf, "RIFE zc-out: shared ring ready (%d slots, %dx%d %s)\n",
+            p->zc_ring_n, w, h, p->zc_hdr_mode ? "RGBA16F HDR" : "BGRA");
     return true;
 }
 
@@ -3189,6 +3388,9 @@ static uint64_t zc_out_paint_placeholder(struct mp_filter *vf,
     struct priv *p = vf->priv;
     HRESULT hr;
 
+    if (!zc_wait_cmd_alloc(vf))
+        return 0;
+
     ID3D12CommandAllocator_Reset(p->zc_cmd_alloc);
     ID3D12GraphicsCommandList_Reset(p->zc_cmd_list, p->zc_cmd_alloc, NULL);
 
@@ -3214,6 +3416,8 @@ static uint64_t zc_out_paint_placeholder(struct mp_filter *vf,
     ID3D12GraphicsCommandList_Close(p->zc_cmd_list);
     ID3D12CommandList *lists[] = { (ID3D12CommandList *)p->zc_cmd_list };
     ID3D12CommandQueue_ExecuteCommandLists(p->zc_queue, 1, lists);
+    if (!zc_signal_cmd_alloc(vf))
+        return 0;
 
     uint64_t v = atomic_fetch_add(&p->zc_xfence_value, 1) + 1;
     hr = ID3D12CommandQueue_Signal(p->zc_queue, p->zc_xfence_d3d12, v);
@@ -3299,20 +3503,26 @@ static struct mp_image *zc_out_make_mpi(struct mp_filter *vf,
     atomic_store(&s->in_flight, 0);
 
     mp_image_copy_attributes(out, src);
-    out->params.hw_subfmt = IMGFMT_BGRA;
-    // Output is BGRA; we don't preserve HDR through the 8-bit SDR pipeline,
-    // so strip both the YUV-flavoured bits AND the HDR primaries/transfer
-    // metadata. Otherwise downstream vo_gpu_next would treat our SDR-range
-    // pixels as PQ-encoded HDR and apply an inverse PQ EOTF, producing
-    // heavy colour shifts (notably green casts on Dolby Vision content).
+    int out_subfmt = p->zc_out_subfmt ? p->zc_out_subfmt : IMGFMT_BGRA;
+    out->params.hw_subfmt = out_subfmt;
     out->params.repr.sys = PL_COLOR_SYSTEM_RGB;
     out->params.repr.levels = PL_COLOR_LEVELS_FULL;
     out->params.repr.alpha = PL_ALPHA_NONE;
+    out->params.repr.bits = (struct pl_bit_encoding){0};
     out->params.chroma_location = PL_CHROMA_UNKNOWN;
-    out->params.color.primaries = PL_COLOR_PRIM_BT_709;
-    out->params.color.transfer = PL_COLOR_TRC_BT_1886;
-    out->params.color.hdr = (struct pl_hdr_metadata){0};
-    out->params.light = MP_CSP_LIGHT_DISPLAY;
+    if (p->zc_hdr_mode) {
+        // Native 16-bit FP16 HDR10/HLG pipeline: preserve BT.2020 primaries,
+        // PQ/HLG transfer, and mastering/CLL HDR metadata verbatim.
+        if (out->params.color.primaries == PL_COLOR_PRIM_UNKNOWN)
+            out->params.color.primaries = PL_COLOR_PRIM_BT_2020;
+    } else {
+        // 8-bit SDR BGRA output: strip HDR metadata so downstream vo_gpu_next
+        // does not apply an inverse PQ EOTF to SDR-range pixels.
+        out->params.color.primaries = PL_COLOR_PRIM_BT_709;
+        out->params.color.transfer = PL_COLOR_TRC_BT_1886;
+        out->params.color.hdr = (struct pl_hdr_metadata){0};
+        out->params.light = MP_CSP_LIGHT_DISPLAY;
+    }
     mp_image_params_guess_csp(&out->params);
     return out;
 }
@@ -3538,6 +3748,11 @@ static bool run_inference(struct mp_filter *vf,
     // direct-import path on the first such frame; if init fails we silently
     // fall back to the CPU pack path (which requires an upstream RGB0
     // conversion).
+    // Wait for any in-flight D3D12 submission BEFORE replacing staging resources
+    // (nv12_input_init) or rewriting upload buffers / resetting p->zc_cmd_alloc.
+    if (p->use_zc && !zc_wait_cmd_alloc(vf))
+        return false;
+
     bool nv12_path = false;
     if (p->use_zc && p->use_pack_shader && p->opts->nv12_input &&
         prev->imgfmt == IMGFMT_D3D11 && cur->imgfmt == IMGFMT_D3D11 &&
@@ -3548,10 +3763,26 @@ static bool run_inference(struct mp_filter *vf,
         if (!p->use_nv12_input ||
             p->nv12_subfmt != cur->params.hw_subfmt)
         {
-            (void)nv12_input_init(vf, p->orig_w, p->orig_h,
-                                  cur->params.hw_subfmt);
+            if (!nv12_input_init(vf, p->orig_w, p->orig_h,
+                                 cur->params.hw_subfmt))
+            {
+                MP_WARN(vf, "RIFE: GPU NV12/P010 import unavailable; "
+                            "bypassing pair\n");
+                return false;
+            }
         }
         nv12_path = p->use_nv12_input;
+    }
+
+    // Fail closed: never read an IMGFMT_D3D11 ID3D11Texture2D* pointer as CPU RGB0!
+    if (!nv12_path &&
+        (prev->imgfmt != IMGFMT_RGB0 || cur->imgfmt != IMGFMT_RGB0))
+    {
+        MP_WARN(vf, "RIFE: incompatible non-RGB0 frames (%s / %s) without "
+                    "GPU import; bypassing pair\n",
+                mp_imgfmt_to_name(prev->imgfmt),
+                mp_imgfmt_to_name(cur->imgfmt));
+        return false;
     }
 
     bool need_cpu_pack = (!p->use_pack_shader || p->opts->pack_shader_debug)
@@ -3574,8 +3805,21 @@ static bool run_inference(struct mp_filter *vf,
 
     if (p->use_zc) {
         HRESULT hr;
-        ID3D12CommandAllocator_Reset(p->zc_cmd_alloc);
-        ID3D12GraphicsCommandList_Reset(p->zc_cmd_list, p->zc_cmd_alloc, NULL);
+        // Wait for any previous submission on p->zc_cmd_alloc before rewriting
+        // upload buffers or resetting the command allocator.
+        if (!zc_wait_cmd_alloc(vf))
+            return false;
+
+        hr = ID3D12CommandAllocator_Reset(p->zc_cmd_alloc);
+        if (FAILED(hr)) {
+            MP_ERR(vf, "RIFE zc: alloc reset hr=0x%08lx\n", (unsigned long)hr);
+            return false;
+        }
+        hr = ID3D12GraphicsCommandList_Reset(p->zc_cmd_list, p->zc_cmd_alloc, NULL);
+        if (FAILED(hr)) {
+            MP_ERR(vf, "RIFE zc: cmdlist reset hr=0x%08lx\n", (unsigned long)hr);
+            return false;
+        }
 
         D3D12_RESOURCE_BARRIER b = {
             .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -3737,6 +3981,8 @@ static bool run_inference(struct mp_filter *vf,
         }
 
         ID3D12CommandQueue_ExecuteCommandLists(p->zc_queue, 1, lists1);
+        if (!zc_signal_cmd_alloc(vf))
+            return false;
 
         // Resolve scene/static decision before deciding whether to run RIFE.
         // STATIC: prev ≈ cur, mid = cur (skip ML).
@@ -3769,34 +4015,16 @@ static bool run_inference(struct mp_filter *vf,
         }
 
         if (skip_rife) {
-            // Phase C (no-RIFE variant): copy cur into out_slot (and cur_slot
-            // if requested). Restore zc_in_default and zc_out_default to
-            // COMMON. Signal cross-fence so D3D11 side waits.
-            //
-            // CRITICAL: cmd_list1 (pack/meta/diff) was just submitted at line
-            // ExecuteCommandLists above. Resetting the command allocator
-            // while that submission is still in flight on the GPU is UB per
-            // D3D12 spec and triggers TDR / device hang under sustained
-            // back-pressure (observed at multiplier >= 4x). The NORMAL ML
-            // path is only safe because OrtRun + SynchronizeBoundOutputs
-            // implicitly drains the queue before its allocator reset; the
-            // STATIC/SCENE path has no such drain. Force one here.
-            {
-                uint64_t v_drain = atomic_fetch_add(&p->zc_xfence_value, 1) + 1;
-                hr = ID3D12CommandQueue_Signal(p->zc_queue,
-                                               p->zc_xfence_d3d12, v_drain);
-                if (SUCCEEDED(hr) &&
-                    ID3D12Fence_GetCompletedValue(p->zc_xfence_d3d12) < v_drain)
-                {
-                    if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(
-                            p->zc_xfence_d3d12, v_drain, p->zc_fence_event)))
-                    {
-                        WaitForSingleObject(p->zc_fence_event, 1000);
-                    }
-                }
-            }
-            ID3D12CommandAllocator_Reset(p->zc_cmd_alloc);
-            ID3D12GraphicsCommandList_Reset(p->zc_cmd_list, p->zc_cmd_alloc, NULL);
+            // Phase C (no-RIFE variant): wait for lists1 to retire before
+            // resetting p->zc_cmd_alloc, then copy cur into out_slot/cur_slot.
+            if (!zc_wait_cmd_alloc(vf))
+                return false;
+            hr = ID3D12CommandAllocator_Reset(p->zc_cmd_alloc);
+            if (FAILED(hr))
+                return false;
+            hr = ID3D12GraphicsCommandList_Reset(p->zc_cmd_list, p->zc_cmd_alloc, NULL);
+            if (FAILED(hr))
+                return false;
 
             copy_shader_record(p, out_slot);
             if (cur_slot)
@@ -3820,6 +4048,8 @@ static bool run_inference(struct mp_filter *vf,
             ID3D12GraphicsCommandList_Close(p->zc_cmd_list);
             ID3D12CommandList *lists2[] = { (ID3D12CommandList *)p->zc_cmd_list };
             ID3D12CommandQueue_ExecuteCommandLists(p->zc_queue, 1, lists2);
+            if (!zc_signal_cmd_alloc(vf))
+                return false;
 
             uint64_t v = atomic_fetch_add(&p->zc_xfence_value, 1) + 1;
             hr = ID3D12CommandQueue_Signal(p->zc_queue, p->zc_xfence_d3d12, v);
@@ -3847,8 +4077,14 @@ static bool run_inference(struct mp_filter *vf,
         st = api->SynchronizeBoundOutputs(p->zc_io_binding);
         if (!ort_check(vf, st, "SynchronizeBoundOutputs")) return false;
 
-        ID3D12CommandAllocator_Reset(p->zc_cmd_alloc);
-        ID3D12GraphicsCommandList_Reset(p->zc_cmd_list, p->zc_cmd_alloc, NULL);
+        if (!zc_wait_cmd_alloc(vf))
+            return false;
+        hr = ID3D12CommandAllocator_Reset(p->zc_cmd_alloc);
+        if (FAILED(hr))
+            return false;
+        hr = ID3D12GraphicsCommandList_Reset(p->zc_cmd_list, p->zc_cmd_alloc, NULL);
+        if (FAILED(hr))
+            return false;
 
         if (out_slot && p->use_unpack_shader) {
             // Step 5c.3 path: GPU-unpack ML output into the ring slot
@@ -3879,6 +4115,8 @@ static bool run_inference(struct mp_filter *vf,
             ID3D12GraphicsCommandList_Close(p->zc_cmd_list);
             ID3D12CommandList *lists2[] = { (ID3D12CommandList *)p->zc_cmd_list };
             ID3D12CommandQueue_ExecuteCommandLists(p->zc_queue, 1, lists2);
+            if (!zc_signal_cmd_alloc(vf))
+                return false;
 
             uint64_t v = atomic_fetch_add(&p->zc_xfence_value, 1) + 1;
             hr = ID3D12CommandQueue_Signal(p->zc_queue, p->zc_xfence_d3d12, v);
@@ -3922,20 +4160,10 @@ static bool run_inference(struct mp_filter *vf,
         ID3D12GraphicsCommandList_Close(p->zc_cmd_list);
         ID3D12CommandList *lists2[] = { (ID3D12CommandList *)p->zc_cmd_list };
         ID3D12CommandQueue_ExecuteCommandLists(p->zc_queue, 1, lists2);
-
-        p->zc_fence_value++;
-        hr = ID3D12CommandQueue_Signal(p->zc_queue, p->zc_fence,
-                                       p->zc_fence_value);
-        if (FAILED(hr)) {
-            MP_ERR(vf, "RIFE zc: queue signal hr=0x%08lx\n",
-                   (unsigned long)hr);
+        if (!zc_signal_cmd_alloc(vf))
             return false;
-        }
-        if (ID3D12Fence_GetCompletedValue(p->zc_fence) < p->zc_fence_value) {
-            ID3D12Fence_SetEventOnCompletion(p->zc_fence, p->zc_fence_value,
-                                             p->zc_fence_event);
-            WaitForSingleObject(p->zc_fence_event, INFINITE);
-        }
+        if (!zc_wait_cmd_alloc(vf))
+            return false;
 
         void *rb_ptr = NULL;
         D3D12_RANGE read_all = { 0, p->zc_out_bytes };
@@ -4049,13 +4277,40 @@ enum rife_bypass_reason {
     RIFE_BYPASS_SIZE,
 };
 
+static bool rife_can_native_hdr(const struct priv *p,
+                                const struct mp_image *img)
+{
+    if (!p->opts->hdr_native || !img)
+        return false;
+    // Only non-constant-luminance YCbCr matrices handled by cs_nv12_to_rgba
+    // are eligible; Dolby Vision, BT.2020-CL, and BT.2100 ICtCp must bypass.
+    switch (img->params.repr.sys) {
+    case PL_COLOR_SYSTEM_UNKNOWN:
+    case PL_COLOR_SYSTEM_BT_2020_NC:
+    case PL_COLOR_SYSTEM_BT_709:
+    case PL_COLOR_SYSTEM_BT_601:
+        break;
+    default:
+        return false;
+    }
+    if (img->params.color.transfer != PL_COLOR_TRC_PQ &&
+        img->params.color.transfer != PL_COLOR_TRC_HLG)
+        return false;
+    return p->opts->nv12_input && p->opts->zerocopy &&
+           p->opts->zerocopy_output && p->opts->pack_shader &&
+           p->opts->unpack_shader &&
+           img->imgfmt == IMGFMT_D3D11 &&
+           img->params.hw_subfmt == IMGFMT_P010;
+}
+
 static enum rife_bypass_reason rife_bypass_reason(struct priv *p,
                                                   struct mp_image *img)
 {
     if (p->opts->hdr_passthrough &&
         (img->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION ||
-         img->params.color.transfer == PL_COLOR_TRC_PQ ||
-         img->params.color.transfer == PL_COLOR_TRC_HLG))
+         ((img->params.color.transfer == PL_COLOR_TRC_PQ ||
+           img->params.color.transfer == PL_COLOR_TRC_HLG) &&
+          !rife_can_native_hdr(p, img))))
     {
         return RIFE_BYPASS_HDR;
     }
@@ -4226,19 +4481,20 @@ static bool zc_init(struct mp_filter *vf, struct mp_image *src)
     ID3D11Device_AddRef(p->d3d11_dev);
     ID3D11Device_GetImmediateContext(p->d3d11_dev, &p->d3d11_ctx);
 
+    int out_subfmt = p->zc_out_subfmt ? p->zc_out_subfmt : IMGFMT_BGRA;
     if (!mp_update_av_hw_frames_pool(&p->hw_pool, p->av_device_ref,
-                                     IMGFMT_D3D11, IMGFMT_BGRA,
+                                     IMGFMT_D3D11, out_subfmt,
                                      src->w, src->h, false))
     {
-        MP_WARN(vf, "RIFE zc: hw_pool create failed (%dx%d BGRA)\n",
-                src->w, src->h);
+        MP_WARN(vf, "RIFE zc: hw_pool create failed (%dx%d %s)\n",
+                src->w, src->h, mp_imgfmt_to_name(out_subfmt));
         return false;
     }
 
     p->zc_w = src->w;
     p->zc_h = src->h;
-    MP_INFO(vf, "RIFE zc: BGRA D3D11 hw_pool ready (%dx%d)\n",
-            p->zc_w, p->zc_h);
+    MP_INFO(vf, "RIFE zc: %s D3D11 hw_pool ready (%dx%d)\n",
+            mp_imgfmt_to_name(out_subfmt), p->zc_w, p->zc_h);
     return true;
 }
 
@@ -4363,7 +4619,10 @@ static void vf_rife_process(struct mp_filter *vf)
     // mids or hold a stale prev when the user toggles back on.
     if (!p->opts->enabled) {
         if (p->prev) mp_image_unrefp(&p->prev);
+        mp_image_unrefp(&p->pair_cur_retained);
+        mp_image_unrefp(&p->pair_raw_retained);
         if (p->pending_q_count > 0) pending_q_clear(p);
+        p->target_next_pts_valid = false;
         if (p->raw_pending) mp_image_unrefp(&p->raw_pending);
         if (p->raw_in_head != p->raw_in_tail) {
             for (int i = 0; i < RIFE_RAW_FIFO_N; i++)
@@ -4416,41 +4675,60 @@ static void vf_rife_process(struct mp_filter *vf)
             return;
         struct mp_image *q = pending_q_pop(p);
         mp_pin_in_write(vf->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, q));
-        if (p->pending_q_count > 0)
+        if (p->pending_q_count > 0 || p->pair_cur_retained)
             mp_filter_internal_mark_progress(vf);
         return;
     }
 
-    // 3) Pull a converted frame out of autoconvert and run the rife pipeline.
-    if (!mp_pin_can_transfer_data(vf->ppins[1], p->conv->f->pins[1]))
-        return;
-
-    struct mp_frame frame = mp_pin_out_read(p->conv->f->pins[1]);
-    if (frame.type == MP_FRAME_NONE)
-        return;
-    if (frame.type != MP_FRAME_VIDEO) {
-        // EOF / audio / signalling: drop internal state and forward.
-        mp_image_unrefp(&p->prev);
-        pending_q_clear(p);
-        mp_image_unrefp(&p->raw_pending);
-        for (int i = 0; i < RIFE_RAW_FIFO_N; i++)
-            mp_image_unrefp(&p->raw_in_fifo[i]);
-        p->raw_in_head = p->raw_in_tail = 0;
-        mp_pin_in_write(vf->ppins[1], frame);
-        return;
-    }
-
-    // Pop the matching raw upstream frame from the FIFO. May be NULL if
-    // upstream wasn't VIDEO when we pumped (defensive); we'll fall back to
-    // emitting the RGB0 conversion in that case.
+    // 2b) Continue draining any remaining target-fps ticks for a retained
+    //     long/VFR (prev, cur) pair before pulling a new source frame.
+    struct mp_frame frame = {0};
     struct mp_image *raw = NULL;
-    if (p->raw_in_head != p->raw_in_tail) {
-        raw = p->raw_in_fifo[p->raw_in_head];
-        p->raw_in_fifo[p->raw_in_head] = NULL;
-        p->raw_in_head = (p->raw_in_head + 1) % RIFE_RAW_FIFO_N;
-    }
+    struct mp_image *cur = NULL;
+    bool resuming_retained_pair = false;
+    if (p->pair_cur_retained && p->prev) {
+        if (!mp_pin_in_needs_data(vf->ppins[1]))
+            return;
+        cur = p->pair_cur_retained;
+        p->pair_cur_retained = NULL;
+        raw = p->pair_raw_retained;
+        p->pair_raw_retained = NULL;
+        frame = MAKE_FRAME(MP_FRAME_VIDEO, cur);
+        resuming_retained_pair = true;
+    } else {
+        mp_image_unrefp(&p->pair_cur_retained);
+        mp_image_unrefp(&p->pair_raw_retained);
 
-    struct mp_image *cur = frame.data;
+        // 3) Pull a converted frame out of autoconvert and run the rife pipeline.
+        if (!mp_pin_can_transfer_data(vf->ppins[1], p->conv->f->pins[1]))
+            return;
+
+        frame = mp_pin_out_read(p->conv->f->pins[1]);
+        if (frame.type == MP_FRAME_NONE)
+            return;
+        if (frame.type != MP_FRAME_VIDEO) {
+            // EOF / audio / signalling: drop internal state and forward.
+            mp_image_unrefp(&p->prev);
+            pending_q_clear(p);
+            p->target_next_pts_valid = false;
+            mp_image_unrefp(&p->raw_pending);
+            for (int i = 0; i < RIFE_RAW_FIFO_N; i++)
+                mp_image_unrefp(&p->raw_in_fifo[i]);
+            p->raw_in_head = p->raw_in_tail = 0;
+            mp_pin_in_write(vf->ppins[1], frame);
+            return;
+        }
+
+        // Pop the matching raw upstream frame from the FIFO. May be NULL if
+        // upstream wasn't VIDEO when we pumped (defensive); we'll fall back to
+        // emitting the RGB0 conversion in that case.
+        if (p->raw_in_head != p->raw_in_tail) {
+            raw = p->raw_in_fifo[p->raw_in_head];
+            p->raw_in_fifo[p->raw_in_head] = NULL;
+            p->raw_in_head = (p->raw_in_head + 1) % RIFE_RAW_FIFO_N;
+        }
+        cur = frame.data;
+    }
     enum rife_bypass_reason bypass = rife_bypass_reason(
             p, raw ? raw : cur);
     if (bypass != RIFE_BYPASS_NONE) {
@@ -4460,6 +4738,7 @@ static void vf_rife_process(struct mp_filter *vf)
             p->stats_bypassed_size++;
         mp_image_unrefp(&p->prev);
         pending_q_clear(p);
+        p->target_next_pts_valid = false;
         mp_image_unrefp(&p->raw_pending);
         if (raw) {
             mp_frame_unref(&frame);
@@ -4607,6 +4886,14 @@ static void vf_rife_process(struct mp_filter *vf)
 
     if (!p->tried_init) {
         p->tried_init = true;
+        const struct mp_image *meta = raw ? raw : cur;
+        bool is_hdr_stream = rife_can_native_hdr(p, meta);
+        p->zc_hdr_mode    = is_hdr_stream;
+        p->zc_in_tex_fmt  = is_hdr_stream ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                          : DXGI_FORMAT_R8G8B8A8_UNORM;
+        p->zc_out_tex_fmt = is_hdr_stream ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                          : DXGI_FORMAT_B8G8R8A8_UNORM;
+        p->zc_out_subfmt  = is_hdr_stream ? IMGFMT_RGBAF16 : IMGFMT_BGRA;
         if (!ort_load(vf->log)) {
             p->init_failed = true;
         } else if (!init_session(vf, cur->w, cur->h)) {
@@ -4625,9 +4912,30 @@ static void vf_rife_process(struct mp_filter *vf)
                     "reinit not yet supported, falling back to passthrough.\n",
                 p->orig_w, p->orig_h, cur->w, cur->h);
         mp_image_unrefp(&p->prev);
+        p->target_next_pts_valid = false;
         mp_image_unrefp(&raw);
         mp_pin_in_write(vf->ppins[1], frame);
         return;
+    }
+
+    // Guard against mid-session SDR<->HDR transitions (never mis-tag colorspace).
+    {
+        const struct mp_image *meta = raw ? raw : cur;
+        bool frame_hdr = (meta->params.color.transfer == PL_COLOR_TRC_PQ ||
+                          meta->params.color.transfer == PL_COLOR_TRC_HLG);
+        if (frame_hdr != p->zc_hdr_mode && p->opts->hdr_passthrough) {
+            p->stats_bypassed_hdr++;
+            mp_image_unrefp(&p->prev);
+            pending_q_clear(p);
+            p->target_next_pts_valid = false;
+            if (raw) {
+                mp_frame_unref(&frame);
+                mp_pin_in_write(vf->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, raw));
+            } else {
+                mp_pin_in_write(vf->ppins[1], frame);
+            }
+            return;
+        }
     }
 
     int N = p->opts->multiplier;
@@ -4638,7 +4946,8 @@ static void vf_rife_process(struct mp_filter *vf)
     // Sticky for the lifetime of the session. Requires the user to have set
     // both zerocopy=yes and zerocopy_output=yes, the raw input to be a
     // D3D11 surface, and the zc-out ring + unpack-shader pipeline to come
-    // up cleanly. If anything fails we fall back to the legacy RGB0 output.
+    // up cleanly. If anything fails we fall back to the legacy RGB0 output
+    // (or bypass in HDR mode to avoid degrading PQ/HLG to 8-bit SDR).
     if (!p->zc_out_ml_decided) {
         p->zc_out_ml_decided = true;
         if (p->opts->zerocopy && p->opts->zerocopy_output && p->use_zc &&
@@ -4673,9 +4982,26 @@ static void vf_rife_process(struct mp_filter *vf)
             if (ok) {
                 p->use_zc_out_ml = true;
                 MP_INFO(vf, "RIFE zc-out ML mode active: D3D11 in -> "
-                            "D3D12/DML -> D3D11 BGRA out\n");
+                            "D3D12/DML -> D3D11 %s out\n",
+                        p->zc_hdr_mode ? "RGBA16F HDR" : "BGRA");
             }
         }
+    }
+
+    // Native HDR requires the FP16 GPU zero-copy output path; never drop down
+    // to 8-bit CPU RGB0 which would corrupt PQ/HLG transfer metadata.
+    if (p->zc_hdr_mode && (!p->use_zc_out_ml || !p->use_copy_shader)) {
+        p->stats_bypassed_hdr++;
+        mp_image_unrefp(&p->prev);
+        pending_q_clear(p);
+        p->target_next_pts_valid = false;
+        if (raw) {
+            mp_frame_unref(&frame);
+            mp_pin_in_write(vf->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, raw));
+        } else {
+            mp_pin_in_write(vf->ppins[1], frame);
+        }
+        return;
     }
 
     // First frame: no prev yet, cannot interpolate. We still need to emit
@@ -4684,6 +5010,12 @@ static void vf_rife_process(struct mp_filter *vf)
     // the autoconvert d3d11 path trips a hardware-context mismatch.
     if (!p->prev) {
         mp_image_setrefp(&p->prev, cur);
+        if (p->opts->target_fps > 0.0f && cur->pts != MP_NOPTS_VALUE) {
+            p->target_next_pts = cur->pts + 1.0 / (double)p->opts->target_fps;
+            p->target_next_pts_valid = true;
+        } else {
+            p->target_next_pts_valid = false;
+        }
         if (p->use_zc_out_ml && p->use_copy_shader) {
             struct rife_zc_slot *slot = zc_out_acquire(p);
             if (slot) {
@@ -4705,7 +5037,7 @@ static void vf_rife_process(struct mp_filter *vf)
                     zc_slot_release(slot);
                 }
             }
-            // cur_only_to_slot path failed; fall through to RGB0 emit
+            // cur_only_to_slot path failed; fall through to raw/RGB0 emit
             // (single one-time format flip at startup).
         }
         mp_image_unrefp(&raw);
@@ -4713,25 +5045,42 @@ static void vf_rife_process(struct mp_filter *vf)
         return;
     }
 
-    // Run the midpoint inference using prev and cur.
-    // Tick FPS counter once per source pair (whether or not RIFE actually
-    // runs - STATIC/SCENE skips still emit `multiplier` output frames).
-    {
-        double now = mp_time_sec();
-        if (p->fps_window_start == 0.0)
-            p->fps_window_start = now;
-        p->fps_window_count++;
-        double dt = now - p->fps_window_start;
-        if (dt >= 1.0) {
-            p->fps_source_pps = (double)p->fps_window_count / dt;
-            p->fps_window_count = 0;
-            p->fps_window_start = now;
+    // Plan the exact output timesteps for this (prev, cur) pair: either
+    // integer `multiplier` (target_fps <= 0) or continuous fractional
+    // timesteps matching `target-fps` (up to RIFE_PENDING_Q_N=16 outputs/pair,
+    // covering 24fps -> 360Hz with zero dropped ticks).
+    struct mp_rife_output_spec specs[RIFE_PENDING_Q_N];
+    bool valid_pts = (p->prev->pts != MP_NOPTS_VALUE &&
+                      cur->pts != MP_NOPTS_VALUE);
+    int n_specs = mp_rife_plan_pair(
+        p->prev->pts,
+        cur->pts,
+        cur->pkt_duration,
+        valid_pts,
+        N,
+        (double)p->opts->target_fps,
+        &p->target_next_pts,
+        &p->target_next_pts_valid,
+        specs,
+        RIFE_PENDING_Q_N);
+
+    // Count interpolated specs (!is_cur) and optional trailing source `cur`.
+    int n_rife_want = 0;
+    bool want_cur = false;
+    struct mp_rife_output_spec cur_spec = {
+        .pts = cur->pts, .duration = cur->pkt_duration, .t = 1.0f, .is_cur = true
+    };
+    struct mp_rife_output_spec rife_specs[RIFE_PENDING_Q_N];
+    for (int i = 0; i < n_specs; i++) {
+        if (specs[i].is_cur) {
+            want_cur = true;
+            cur_spec = specs[i];
+        } else {
+            rife_specs[n_rife_want++] = specs[i];
         }
     }
-    struct mp_image *mid = NULL;
-    struct rife_zc_slot *mid_slot = NULL;
-    struct rife_zc_slot *cur_slot = NULL;
-    struct mp_image *cur_mp = NULL;  // BGRA wrapping of cur_slot, if any
+
+    struct mp_image *cur_mp = NULL;
     uint64_t xfv = 0;
     bool zc_emit = (p->use_zc_out_ml && p->use_copy_shader && raw &&
                     raw->imgfmt == IMGFMT_D3D11);
@@ -4745,242 +5094,260 @@ static void vf_rife_process(struct mp_filter *vf)
         }
     }
 
-    // ---- Acquire output slots for Nx interpolation. ----
-    // We need (N-1) mid slots + 1 cur projection slot. If the ring is short,
-    // degrade N down to what we can actually fit. Always require at least
-    // 1 mid + 1 cur (= N=2) for the zc-out ML happy path; otherwise fall
-    // through to the existing degraded paths below.
-    struct rife_zc_slot *mid_slots[RIFE_PENDING_Q_N] = {0};
-    int n_mid = 0;
-    if (zc_emit && size_ok) {
-        int want_mid = N - 1;
-        for (int i = 0; i < want_mid; i++) {
-            mid_slots[i] = zc_out_acquire(p);
-            if (!mid_slots[i]) break;
-            n_mid++;
-        }
-        cur_slot = (n_mid > 0) ? zc_out_acquire(p) : NULL;
-        if (n_mid == 0 || !cur_slot) {
-            for (int i = 0; i < n_mid; i++) {
-                zc_slot_release(mid_slots[i]);
-                mid_slots[i] = NULL;
-            }
-            n_mid = 0;
-            if (cur_slot) { zc_slot_release(cur_slot); cur_slot = NULL; }
-            if (!p->warned_ring_exhaust) {
-                p->warned_ring_exhaust = true;
-                MP_WARN(vf, "RIFE zc-out: ring fully exhausted at "
-                            "multiplier=%dx (need %d slots/pair, ring=%d). "
-                            "Falling back to passthrough; consider lowering "
-                            "the multiplier or scale.\n",
-                        N, N, p->zc_ring_n);
-            }
-            MP_TRACE(vf, "RIFE zc-out: ring exhausted, "
-                         "passthrough this frame\n");
-        } else if (n_mid < want_mid) {
-            p->ring_short_count++;
-            // Warn once after a sustained pattern of degradation, not after
-            // every brief blip.
-            if (!p->warned_ring_tight && p->ring_short_count >= 16) {
-                p->warned_ring_tight = true;
-                MP_WARN(vf, "RIFE zc-out: ring tight at multiplier=%dx; "
-                            "sustained degradation to %dx (got %d of %d "
-                            "mids). Downstream is consuming slower than "
-                            "we produce.\n",
-                        N, n_mid + 1, n_mid, want_mid);
-            }
-            MP_TRACE(vf, "RIFE zc-out: ring tight (got %d of %d mids); "
-                         "this pair runs at %dx instead of %dx\n",
-                     n_mid, want_mid, n_mid + 1, N);
-        } else {
-            p->ring_short_count = 0;
-        }
-    }
-    // Effective per-pair multiplier honoured (1 mid+1 cur = 2x). May be < N.
-    int N_eff = (n_mid > 0 && cur_slot) ? (n_mid + 1) : 2;
-    // For backwards compat with the legacy degraded-path code below, expose
-    // the first mid_slot as "mid_slot".
-    mid_slot = (n_mid > 0) ? mid_slots[0] : NULL;
-
-    if (zc_emit && size_ok && !cur_slot) {
-        // Ring fully exhausted: try at least to project cur via the copy
-        // shader using the standalone helper (one slot needed). If that
-        // fails too, fall back to emitting cur as RGB0 (one-time reconfig).
-        if (mid_slot) { zc_slot_release(mid_slot); mid_slot = NULL; }
-        struct rife_zc_slot *only = zc_out_acquire(p);
-        if (only) {
-            uint64_t fv = 0;
-            if (cur_only_to_slot(vf, cur, only, &fv)) {
-                struct mp_image *out = zc_out_make_mpi(vf, only,
-                                                       raw ? raw : cur);
-                if (out) {
-                    out->pts = cur->pts;
-                    out->pkt_duration = cur->pkt_duration;
-                    mp_image_setrefp(&p->prev, cur);
-                    mp_frame_unref(&frame);
-                    mp_pin_in_write(vf->ppins[1],
-                            MAKE_FRAME(MP_FRAME_VIDEO, out));
-                    mp_image_unrefp(&raw);
-                    return;
+    // Zero-ML fast path (e.g. target-fps <= source FPS, invalid PTS, or single snapped cur).
+    if (n_rife_want == 0) {
+        mp_image_setrefp(&p->prev, cur);
+        uint64_t emitted = 1;
+        if (zc_emit && size_ok) {
+            struct rife_zc_slot *only = zc_out_acquire(p);
+            if (only) {
+                uint64_t fv = 0;
+                if (cur_only_to_slot(vf, cur, only, &fv)) {
+                    struct mp_image *out = zc_out_make_mpi(vf, only,
+                                                           raw ? raw : cur);
+                    if (out) {
+                        out->pts = cur_spec.pts;
+                        if (cur_spec.duration > 0)
+                            out->pkt_duration = cur_spec.duration;
+                        mp_frame_unref(&frame);
+                        mp_pin_in_write(vf->ppins[1],
+                                MAKE_FRAME(MP_FRAME_VIDEO, out));
+                        mp_image_unrefp(&raw);
+                        goto tick_fps_zero_ml;
+                    }
                 }
                 zc_slot_release(only);
-            } else {
-                zc_slot_release(only);
             }
         }
-        // Fall through to legacy RGB0 emit below.
-        mid_slot = cur_slot = NULL;
-        zc_emit = false;
+        mp_image_unrefp(&raw);
+        mp_pin_in_write(vf->ppins[1], frame);
+tick_fps_zero_ml:;
+        double now = mp_time_sec();
+        if (p->fps_window_start == 0.0)
+            p->fps_window_start = now;
+        p->fps_window_count++;
+        p->fps_output_window_count += emitted;
+        double fdt = now - p->fps_window_start;
+        if (fdt >= 1.0) {
+            p->fps_source_pps = (double)p->fps_window_count / fdt;
+            p->fps_output_pps = (double)p->fps_output_window_count / fdt;
+            p->fps_window_count = 0;
+            p->fps_output_window_count = 0;
+            p->fps_window_start = now;
+        }
+        return;
     }
 
-    // ---- Run RIFE for each midpoint, build mid mp_images, queue them. ----
-    bool zc_loop_path = (n_mid > 0 && cur_slot);
+    // ---- Run RIFE incrementally per planned timestep ----
+    // Acquire only the 1 (or 2 on the final timestep when want_cur) ring slots
+    // needed for each iteration; zc_out_make_mpi copies into hw_pool and arms
+    // the consumer fence immediately so ring capacity never truncates high-
+    // refresh schedules (e.g. 24 -> 240/360 Hz).
+    bool zc_loop_path = (zc_emit && size_ok);
     bool any_inference_failed = false;
     struct mp_image *mids[RIFE_PENDING_Q_N] = {0};
     int n_built = 0;
 
     if (zc_loop_path) {
-        for (int i = 1; i <= n_mid; i++) {
-            float ti = (float)i / (float)N_eff;
-            bool last = (i == n_mid);
-            // Only run frame-diff on the first iteration. Iterations 2..N-1
-            // reuse that decision (force_skip if it was static/scene).
-            bool force_skip = (i > 1) && (p->diff_last_kind != 0);
-            if (!run_inference(vf, p->prev, cur, ti,
-                               mid_slots[i - 1],
-                               last ? cur_slot : NULL,
-                               &xfv, force_skip, i > 1))
-            {
+        for (int i = 0; i < n_rife_want; i++) {
+            bool last = (i == n_rife_want - 1);
+            struct rife_zc_slot *slot_mid = zc_out_acquire(p);
+            if (!slot_mid) {
+                p->ring_short_count++;
+                if (!p->warned_ring_exhaust) {
+                    p->warned_ring_exhaust = true;
+                    MP_WARN(vf, "RIFE zc-out: ring exhausted at step %d/%d "
+                                "(ring=%d). Falling back to passthrough.\n",
+                            i + 1, n_rife_want, p->zc_ring_n);
+                }
                 any_inference_failed = true;
                 break;
             }
-            struct mp_image *mi = zc_out_make_mpi(vf, mid_slots[i - 1],
+            struct rife_zc_slot *slot_cur = (last && want_cur)
+                ? zc_out_acquire(p) : NULL;
+            if (last && want_cur && !slot_cur) {
+                zc_slot_release(slot_mid);
+                any_inference_failed = true;
+                break;
+            }
+
+            float ti = rife_specs[i].t;
+            bool force_skip = (i > 0) && (p->diff_last_kind != 0);
+            if (!run_inference(vf, p->prev, cur, ti,
+                               slot_mid, slot_cur,
+                               &xfv, force_skip, i > 0))
+            {
+                zc_slot_release(slot_mid);
+                if (slot_cur) zc_slot_release(slot_cur);
+                any_inference_failed = true;
+                break;
+            }
+
+            struct mp_image *mi = zc_out_make_mpi(vf, slot_mid,
                                                   raw ? raw : cur);
             if (!mi) {
+                if (slot_cur) zc_slot_release(slot_cur);
                 any_inference_failed = true;
                 break;
             }
-            // PTS at prev.pts + i/N * (cur.pts - prev.pts).
-            double mi_pts = cur->pts;
-            if (p->prev->pts != MP_NOPTS_VALUE && cur->pts != MP_NOPTS_VALUE) {
-                mi_pts = p->prev->pts +
-                         (cur->pts - p->prev->pts) * ((double)i / N_eff);
-                double step = (cur->pts - p->prev->pts) / (double)N_eff;
-                if (step > 0)
-                    mi->pkt_duration = step;
-            }
-            mi->pts = mi_pts;
+            mi->pts = rife_specs[i].pts;
+            if (rife_specs[i].duration > 0.0)
+                mi->pkt_duration = rife_specs[i].duration;
             mids[n_built++] = mi;
+
+            if (slot_cur) {
+                cur_mp = zc_out_make_mpi(vf, slot_cur, raw ? raw : cur);
+                if (!cur_mp) {
+                    any_inference_failed = true;
+                    break;
+                }
+                cur_mp->pts = cur_spec.pts;
+                if (cur_spec.duration > 0.0)
+                    cur_mp->pkt_duration = cur_spec.duration;
+            }
         }
         if (any_inference_failed) {
-            // Release whatever didn't get consumed by zc_out_make_mpi.
-            for (int i = 0; i < n_mid; i++) {
-                if (mid_slots[i] && i + 1 > n_built) {
-                    zc_slot_release(mid_slots[i]);
-                    mid_slots[i] = NULL;
-                }
-            }
-            if (cur_slot) { zc_slot_release(cur_slot); cur_slot = NULL; }
             for (int i = 0; i < n_built; i++)
                 mp_image_unrefp(&mids[i]);
             n_built = 0;
+            if (cur_mp) mp_image_unrefp(&cur_mp);
         } else {
-            // Build cur projection mp_image.
-            cur_mp = zc_out_make_mpi(vf, cur_slot, raw ? raw : cur);
-            if (!cur_mp) {
-                zc_slot_release(cur_slot);
-                cur_slot = NULL;
-                for (int i = 0; i < n_built; i++)
-                    mp_image_unrefp(&mids[i]);
-                n_built = 0;
-            } else {
-                cur_mp->pts = cur->pts;
-                cur_mp->pkt_duration = cur->pkt_duration;
-            }
+            p->ring_short_count = 0;
         }
-    } else {
-        // Legacy degraded path (no zc-out ML or ring exhausted): single 2x
-        // midpoint via run_inference + build_midpoint fallback. Always 2x
-        // here, regardless of N.
-        if (run_inference(vf, p->prev, cur, 0.5f,
-                          mid_slot, cur_slot,
-                          (mid_slot || cur_slot) ? &xfv : NULL,
-                          /*force_skip=*/false,
-                          /*reuse_pair=*/false))
-        {
-            if (cur_slot) {
-                cur_mp = zc_out_make_mpi(vf, cur_slot, raw ? raw : cur);
-                if (!cur_mp) {
-                    zc_slot_release(cur_slot);
-                    cur_slot = NULL;
-                } else {
-                    cur_mp->pts = cur->pts;
-                    cur_mp->pkt_duration = cur->pkt_duration;
-                }
+    } else if (!p->zc_hdr_mode) {
+        // Legacy CPU/RGB0 degraded path: run planned specs sequentially.
+        for (int i = 0; i < n_rife_want; i++) {
+            if (!run_inference(vf, p->prev, cur, rife_specs[i].t,
+                               NULL, NULL, NULL,
+                               /*force_skip=*/false,
+                               /*reuse_pair=*/i > 0))
+            {
+                break;
             }
-            if (mid_slot) {
-                mid = zc_out_make_mpi(vf, mid_slot, raw ? raw : cur);
-                if (!mid) {
-                    zc_slot_release(mid_slot);
-                    mid_slot = NULL;
-                } else {
-                    double mid_pts = cur->pts;
-                    if (p->prev->pts != MP_NOPTS_VALUE &&
-                        cur->pts  != MP_NOPTS_VALUE)
-                        mid_pts = (p->prev->pts + cur->pts) * 0.5;
-                    mid->pts = mid_pts;
-                    if (p->prev->pts != MP_NOPTS_VALUE &&
-                        cur->pts  != MP_NOPTS_VALUE)
-                    {
-                        double half = (cur->pts - p->prev->pts) * 0.5;
-                        if (half > 0) mid->pkt_duration = half;
-                    }
-                }
-            } else if (!cur_slot) {
-                mid = build_midpoint(vf, p->prev, cur);
-            }
-        } else {
-            if (mid_slot) zc_slot_release(mid_slot);
-            if (cur_slot) zc_slot_release(cur_slot);
-            mid_slot = cur_slot = NULL;
+            struct mp_image *mi = build_midpoint(vf, p->prev, cur);
+            if (!mi)
+                break;
+            mi->pts = rife_specs[i].pts;
+            if (rife_specs[i].duration > 0.0)
+                mi->pkt_duration = rife_specs[i].duration;
+            mids[n_built++] = mi;
         }
     }
 
-    // prev becomes cur for the next iteration regardless of success.
-    mp_image_setrefp(&p->prev, cur);
+    // Retain (prev, cur) if more target-fps ticks remain for a long/VFR frame;
+    // otherwise advance prev to cur for the next source frame.
+    bool more_ticks_remain = !any_inference_failed &&
+        mp_rife_pair_has_more_ticks(
+            cur->pts, valid_pts, (double)p->opts->target_fps,
+            p->target_next_pts, p->target_next_pts_valid);
+    if (more_ticks_remain) {
+        p->pair_cur_retained = mp_image_new_ref(cur);
+        p->pair_raw_retained = raw ? mp_image_new_ref(raw) : NULL;
+    } else {
+        mp_image_setrefp(&p->prev, cur);
+    }
 
-    if (zc_loop_path && n_built > 0 && cur_mp) {
-        // Nx happy path: emit mids[0] immediately, queue mids[1..] + cur.
+    uint64_t n_emitted = 0;
+    if (zc_loop_path && n_built > 0) {
+        // Happy path (supports both integer Nx and fractional target-fps where
+        // cur_mp may be NULL when no tick landed on cur_pts).
         struct mp_image *first = mids[0];
-        for (int i = 1; i < n_built; i++)
-            pending_q_push(p, mids[i]);
-        pending_q_push(p, cur_mp);
-        cur_mp = NULL;
+        n_emitted = 1;
+        for (int i = 1; i < n_built; i++) {
+            if (pending_q_push(p, mids[i]))
+                n_emitted++;
+        }
+        if (cur_mp) {
+            if (pending_q_push(p, cur_mp))
+                n_emitted++;
+            cur_mp = NULL;
+        }
         mp_frame_unref(&frame);
         mp_pin_in_write(vf->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, first));
-        mp_filter_internal_mark_progress(vf);
-    } else if (cur_mp && mid) {
-        // 2x degraded happy path.
-        pending_q_push(p, cur_mp);
-        cur_mp = NULL;
+        if (p->pending_q_count > 0 || p->pair_cur_retained)
+            mp_filter_internal_mark_progress(vf);
+    } else if (zc_loop_path && any_inference_failed) {
+        // Only try cur_only_to_slot if the D3D12 allocator is not poisoned.
+        if (!p->zc_cmd_alloc_poisoned) {
+            struct rife_zc_slot *only = zc_out_acquire(p);
+            if (only) {
+                uint64_t fv = 0;
+                if (cur_only_to_slot(vf, cur, only, &fv)) {
+                    struct mp_image *out = zc_out_make_mpi(vf, only,
+                                                           raw ? raw : cur);
+                    if (out) {
+                        out->pts = cur->pts;
+                        out->pkt_duration = cur->pkt_duration;
+                        n_emitted = 1;
+                        mp_frame_unref(&frame);
+                        mp_pin_in_write(vf->ppins[1],
+                                MAKE_FRAME(MP_FRAME_VIDEO, out));
+                        goto done_emit;
+                    }
+                }
+                zc_slot_release(only);
+            }
+        }
+        n_emitted = 1;
+        if (p->zc_hdr_mode && raw) {
+            mp_frame_unref(&frame);
+            mp_pin_in_write(vf->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, raw));
+            raw = NULL;
+        } else {
+            mp_pin_in_write(vf->ppins[1], frame);
+        }
+    } else if (n_built > 0) {
+        // Legacy RGB0 path.
+        struct mp_image *first = mids[0];
+        n_emitted = 1;
+        for (int i = 1; i < n_built; i++) {
+            if (pending_q_push(p, mids[i]))
+                n_emitted++;
+        }
+        if (want_cur) {
+            struct mp_image *cref = mp_image_new_ref(cur);
+            if (cref) {
+                cref->pts = cur_spec.pts;
+                if (cur_spec.duration > 0.0)
+                    cref->pkt_duration = cur_spec.duration;
+                if (pending_q_push(p, cref))
+                    n_emitted++;
+            }
+        }
         mp_frame_unref(&frame);
-        mp_pin_in_write(vf->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, mid));
-        mp_filter_internal_mark_progress(vf);
-    } else if (cur_mp && !mid) {
-        // Mid alloc/inference failed but cur_slot succeeded: emit cur only
-        // (skip a midpoint this turn); keeps downstream format uniform.
-        mp_frame_unref(&frame);
-        mp_pin_in_write(vf->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, cur_mp));
-        cur_mp = NULL;
-    } else if (mid) {
-        // Legacy RGB0 path (zc-out ML inactive). Always 2x here.
-        pending_q_push(p, mp_image_new_ref(cur));
-        mp_frame_unref(&frame);
-        mp_pin_in_write(vf->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, mid));
-        mp_filter_internal_mark_progress(vf);
+        mp_pin_in_write(vf->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, first));
+        if (p->pending_q_count > 0 || p->pair_cur_retained)
+            mp_filter_internal_mark_progress(vf);
     } else {
-        // Inference/alloc failed entirely: emit cur as-is.
-        mp_pin_in_write(vf->ppins[1], frame);
+        // Inference/alloc failed entirely: emit original frame unchanged.
+        n_emitted = 1;
+        if (p->zc_hdr_mode && raw) {
+            mp_frame_unref(&frame);
+            mp_pin_in_write(vf->ppins[1], MAKE_FRAME(MP_FRAME_VIDEO, raw));
+            raw = NULL;
+        } else {
+            mp_pin_in_write(vf->ppins[1], frame);
+        }
+    }
+
+done_emit:;
+    // Measure actual emitted output frames (not merely planned specs); count
+    // each source pair only once (not on retained-pair continuation batches).
+    {
+        double now = mp_time_sec();
+        if (p->fps_window_start == 0.0)
+            p->fps_window_start = now;
+        if (!resuming_retained_pair)
+            p->fps_window_count++;
+        p->fps_output_window_count += n_emitted;
+        double fdt = now - p->fps_window_start;
+        if (fdt >= 1.0) {
+            p->fps_source_pps = (double)p->fps_window_count / fdt;
+            p->fps_output_pps = (double)p->fps_output_window_count / fdt;
+            p->fps_window_count = 0;
+            p->fps_output_window_count = 0;
+            p->fps_window_start = now;
+        }
     }
     if (cur_mp) mp_image_unrefp(&cur_mp);
     mp_image_unrefp(&raw);
@@ -4990,7 +5357,10 @@ static void vf_rife_reset(struct mp_filter *vf)
 {
     struct priv *p = vf->priv;
     mp_image_unrefp(&p->prev);
+    mp_image_unrefp(&p->pair_cur_retained);
+    mp_image_unrefp(&p->pair_raw_retained);
     pending_q_clear(p);
+    p->target_next_pts_valid = false;
     mp_image_unrefp(&p->raw_pending);
     for (int i = 0; i < RIFE_RAW_FIFO_N; i++)
         mp_image_unrefp(&p->raw_in_fifo[i]);
@@ -5002,6 +5372,8 @@ static void vf_rife_destroy(struct mp_filter *vf)
 {
     struct priv *p = vf->priv;
     mp_image_unrefp(&p->prev);
+    mp_image_unrefp(&p->pair_cur_retained);
+    mp_image_unrefp(&p->pair_raw_retained);
     pending_q_clear(p);
     mp_image_unrefp(&p->raw_pending);
     for (int i = 0; i < RIFE_RAW_FIFO_N; i++)
@@ -5029,10 +5401,16 @@ static bool vf_rife_command(struct mp_filter *vf, struct mp_filter_command *cmd)
                        strcmp(val, "0") == 0);
             if (p->opts->enabled != b) {
                 p->opts->enabled = b;
-                // Drop any queued mids when bypassing — they belong to a
-                // pair that was previously emitted as prev-frame.
-                if (!b)
+                p->fps_window_start = 0.0;
+                p->fps_window_count = 0;
+                p->fps_output_window_count = 0;
+                p->fps_output_pps = 0.0;
+                if (!b) {
                     pending_q_clear(p);
+                    mp_image_unrefp(&p->pair_cur_retained);
+                    mp_image_unrefp(&p->pair_raw_retained);
+                    p->target_next_pts_valid = false;
+                }
                 MP_INFO(vf, "RIFE: enabled -> %s\n", b ? "yes" : "no");
             }
             return true;
@@ -5044,13 +5422,31 @@ static bool vf_rife_command(struct mp_filter *vf, struct mp_filter_command *cmd)
             if (p->opts->multiplier != n) {
                 int old = p->opts->multiplier;
                 p->opts->multiplier = n;
-                // Shrinking: drop already-queued mids from the previous N
-                // (they outnumber the new target and would create cadence
-                // glitches). Growing is safe; the next pair will use the
-                // larger N naturally.
+                p->fps_window_start = 0.0;
+                p->fps_window_count = 0;
+                p->fps_output_window_count = 0;
+                p->fps_output_pps = 0.0;
                 if (n < old)
                     pending_q_clear(p);
                 MP_INFO(vf, "RIFE: multiplier -> %dx\n", n);
+            }
+            return true;
+        }
+        if (strcmp(key, "target-fps") == 0) {
+            float fps = (float)atof(val);
+            if (!isfinite(fps) || fps < 0.0f) fps = 0.0f;
+            if (fps > 360.0f) fps = 360.0f;
+            if (fabsf(p->opts->target_fps - fps) > 1e-4f) {
+                p->opts->target_fps = fps;
+                pending_q_clear(p);
+                mp_image_unrefp(&p->pair_cur_retained);
+                mp_image_unrefp(&p->pair_raw_retained);
+                p->target_next_pts_valid = false;
+                p->fps_window_start = 0.0;
+                p->fps_window_count = 0;
+                p->fps_output_window_count = 0;
+                p->fps_output_pps = 0.0;
+                MP_INFO(vf, "RIFE: target-fps -> %.2f\n", fps);
             }
             return true;
         }
@@ -5098,6 +5494,11 @@ static bool vf_rife_command(struct mp_filter *vf, struct mp_filter_command *cmd)
         mp_tags_set_str(t, "enabled", p->opts->enabled ? "yes" : "no");
         mp_tags_set_str(t, "multiplier",
                         mp_tprintf(16, "%dx", p->opts->multiplier));
+        mp_tags_set_str(t, "target-fps",
+                        mp_tprintf(32, "%.2f", (double)p->opts->target_fps));
+        mp_tags_set_str(t, "hdr-mode", p->zc_hdr_mode ? "fp16" : "sdr");
+        mp_tags_set_str(t, "out-format",
+                        p->zc_out_subfmt ? mp_imgfmt_to_name(p->zc_out_subfmt) : "bgra");
         mp_tags_set_str(t, "model", p->opts->model_path ? p->opts->model_path : "");
         mp_tags_set_str(t, "model-profile",
                         p->opts->model_profile ? p->opts->model_profile : "");
@@ -5170,10 +5571,7 @@ static bool vf_rife_command(struct mp_filter *vf, struct mp_filter_command *cmd)
         mp_tags_set_str(t, "source-fps",
                         mp_tprintf(32, "%.2f", p->fps_source_pps));
         mp_tags_set_str(t, "output-fps",
-                        mp_tprintf(32, "%.2f",
-                                   p->fps_source_pps *
-                                   (double)(p->opts->multiplier > 0
-                                            ? p->opts->multiplier : 1)));
+                        mp_tprintf(32, "%.2f", p->fps_output_pps));
         *(struct mp_tags **)cmd->res = t;
         return true;
     }
@@ -5238,6 +5636,7 @@ static const m_option_t rife_opts_fields[] = {
     {"model-profile",    OPT_STRING(model_profile)},
     {"model-padding",    OPT_INT(model_padding), M_RANGE(32, 128)},
     {"multiplier",       OPT_INT(multiplier),   M_RANGE(2, 8)},
+    {"target-fps",       OPT_FLOAT(target_fps), M_RANGE(0.0, 360.0)},
     {"gpu",              OPT_INT(gpu_id),       M_RANGE(0, 15)},
     {"gpu-luid",         OPT_STRING(gpu_luid)},
     {"scale",            OPT_FLOAT(scale),      M_RANGE(0.25, 1.0)},
@@ -5246,6 +5645,7 @@ static const m_option_t rife_opts_fields[] = {
     {"max-width",        OPT_INT(max_width),    M_RANGE(0, 16384)},
     {"max-height",       OPT_INT(max_height),   M_RANGE(0, 16384)},
     {"hdr-passthrough",  OPT_BOOL(hdr_passthrough)},
+    {"hdr-native",       OPT_BOOL(hdr_native)},
     {"zerocopy-smoke",   OPT_BOOL(zerocopy_smoke)},
     {"zerocopy",         OPT_BOOL(zerocopy)},
     {"zerocopy-output",  OPT_BOOL(zerocopy_output)},
@@ -5267,6 +5667,7 @@ const struct mp_user_filter_entry vf_rife = {
             .model_profile = NULL,
             .model_padding = 32,
             .multiplier = 2,
+            .target_fps = 0.0f,
             .gpu_id = 0,
             .gpu_luid = NULL,
             .scale = 1.0f,
@@ -5275,6 +5676,7 @@ const struct mp_user_filter_entry vf_rife = {
             .max_width = 0,
             .max_height = 0,
             .hdr_passthrough = true,
+            .hdr_native = true,
             .pack_shader = true,
             .unpack_shader = true,
             .nv12_input = false,

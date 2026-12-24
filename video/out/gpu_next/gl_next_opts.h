@@ -36,6 +36,11 @@ struct gl_next_opts {
     float background_blur_radius;
     float corner_rounding;
     bool inter_preserve;
+#if PL_API_VER >= 418
+    int frame_interp_algo;
+    int frame_interp_visualize;
+    struct pl_frame_interp_params frame_interp_params;
+#endif
     struct user_lut lut;
     struct user_lut image_lut;
     struct user_lut target_lut;

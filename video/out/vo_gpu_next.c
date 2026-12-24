@@ -144,7 +144,7 @@ static void flip_page(struct vo *vo)
     }
     p->pending_video_frame_id = 0;
 
-    sw->fns->swap_buffers(sw);
+    gpu_ctx_swap_buffers(p->context);
     bool presented = video_submitted && sw->fns->last_swap_succeeded &&
                      sw->fns->last_swap_succeeded(sw);
     mp_frame_receipt_report(&p->draw_receipt, p->draw_receipt.id,

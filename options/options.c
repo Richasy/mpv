@@ -390,6 +390,7 @@ const struct m_sub_options mp_subtitle_shared_sub_opts = {
             {"auto", SUB_POSITION_AUTO}, {"relative", SUB_POSITION_RELATIVE})},
         {"sub-scale", OPT_FLOAT(sub_scale[0]), M_RANGE(0, 100)},
         {"secondary-sub-scale", OPT_FLOAT(sub_scale[1]), M_RANGE(0, 100)},
+        {"sub-adjust-bottom-only", OPT_BOOL(sub_adjust_bottom_only)},
         {"sub-visibility", OPT_BOOL(sub_visibility[0])},
         {"secondary-sub-visibility", OPT_BOOL(sub_visibility[1])},
         {"sub-ass-override", OPT_CHOICE(ass_style_override[0],

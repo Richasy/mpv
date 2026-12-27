@@ -201,8 +201,49 @@ static bool pack_libass(struct mp_sub_packer *p, struct sub_bitmaps *res)
 
 static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
 {
+    bool has_protected = false;
+    bool has_adjustable = false;
+    for (int i = 0; i < res->num_parts; i++) {
+        if (res->parts[i].no_pos_adjust)
+            has_protected = true;
+        else
+            has_adjustable = true;
+    }
+
     struct mp_rect bb_list[MP_SUB_BB_LIST_MAX];
-    int num_bb = mp_get_sub_bb_list(res, bb_list, MP_SUB_BB_LIST_MAX);
+    bool bb_protected[MP_SUB_BB_LIST_MAX];
+    int num_bb = 0;
+
+    if (has_protected && has_adjustable) {
+        struct sub_bitmap *subset =
+            talloc_array(NULL, struct sub_bitmap, res->num_parts);
+        for (int pass = 0; pass < 2; pass++) {
+            bool want_protected = (pass == 0);
+            int n_sub = 0;
+            for (int i = 0; i < res->num_parts; i++) {
+                if (res->parts[i].no_pos_adjust == want_protected)
+                    subset[n_sub++] = res->parts[i];
+            }
+            if (n_sub == 0)
+                continue;
+            struct sub_bitmaps sub_res = *res;
+            sub_res.parts = subset;
+            sub_res.num_parts = n_sub;
+            int max_pass = pass == 0 ? MP_SUB_BB_LIST_MAX / 2
+                                     : MP_SUB_BB_LIST_MAX - num_bb;
+            if (max_pass <= 0)
+                continue;
+            int count = mp_get_sub_bb_list(&sub_res, bb_list + num_bb, max_pass);
+            for (int k = 0; k < count; k++)
+                bb_protected[num_bb + k] = want_protected;
+            num_bb += count;
+        }
+        talloc_free(subset);
+    } else {
+        num_bb = mp_get_sub_bb_list(res, bb_list, MP_SUB_BB_LIST_MAX);
+        for (int k = 0; k < num_bb; k++)
+            bb_protected[k] = has_protected;
+    }
 
     struct sub_bitmaps imgs = {
         .change_id = res->change_id,
@@ -213,8 +254,11 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
     };
 
     for (int n = 0; n < imgs.num_parts; n++) {
-        imgs.parts[n].w = bb_list[n].x1 - bb_list[n].x0;
-        imgs.parts[n].h = bb_list[n].y1 - bb_list[n].y0;
+        imgs.parts[n] = (struct sub_bitmap){
+            .w = bb_list[n].x1 - bb_list[n].x0,
+            .h = bb_list[n].y1 - bb_list[n].y0,
+            .no_pos_adjust = bb_protected[n],
+        };
     }
 
     if (!pack(p, &imgs, IMGFMT_BGRA))
@@ -238,6 +282,9 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
 
         for (int i = 0; i < res->num_parts; i++) {
             struct sub_bitmap *s = &res->parts[i];
+            if (has_protected && has_adjustable &&
+                s->no_pos_adjust != b->no_pos_adjust)
+                continue;
 
             // Assume mp_get_sub_bb_list() never splits sub bitmaps
             // So we don't clip/adjust the size of the sub bitmap
@@ -263,6 +310,7 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
 // repacks all images). preferred_osd_format can be set to a desired
 // sub_bitmap_format. Currently, only SUBBITMAP_LIBASS is supported.
 void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
+                        const bool *list_no_pos_adjust,
                         int num_image_lists, bool image_lists_changed, bool video_color_space,
                         int preferred_osd_format, struct sub_bitmaps *out)
 {
@@ -287,6 +335,7 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
     };
 
     for (int n = 0; n < num_image_lists; n++) {
+        bool no_pos_adjust = list_no_pos_adjust ? list_no_pos_adjust[n] : false;
         for (struct ass_image *img = image_lists[n]; img; img = img->next) {
             if (img->w == 0 || img->h == 0)
                 continue;
@@ -300,6 +349,7 @@ void mp_sub_packer_pack_ass(struct mp_sub_packer *p, ASS_Image **image_lists,
             b->dh = b->h = img->h;
             b->x = img->dst_x;
             b->y = img->dst_y;
+            b->no_pos_adjust = no_pos_adjust;
             res.num_parts++;
         }
     }

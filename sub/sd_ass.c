@@ -46,9 +46,11 @@
 struct sd_ass_priv {
     struct ass_library *ass_library;
     struct ass_renderer *ass_renderer;
+    struct ass_renderer *ass_renderer_unscaled;
     struct ass_track *ass_track;
     struct ass_track *shadow_track; // for --sub-ass=no rendering
     bool ass_configured;
+    bool ass_unscaled_configured;
     bool is_converted;
     struct lavc_conv *converter;
     struct sd_filter **filters;
@@ -67,7 +69,13 @@ struct sd_ass_priv {
     int num_replacements;
     uint64_t layout_sample_hash;
     double ass_font_scale;
+    double ass_base_font_scale;
+    int converted_unscaled_margin_v;
     bool ass_preserve_layout;
+    bool last_bottom_only;
+    bool had_other_imgs;
+    bool had_bottom_imgs;
+    bool force_repack;
 };
 
 struct seen_packet {
@@ -239,6 +247,11 @@ static void filters_init(struct sd *sd)
 static void enable_output(struct sd *sd, bool enable)
 {
     struct sd_ass_priv *ctx = sd->priv;
+    if (!enable && ctx->ass_renderer_unscaled) {
+        ass_renderer_done(ctx->ass_renderer_unscaled);
+        ctx->ass_renderer_unscaled = NULL;
+        ctx->ass_unscaled_configured = false;
+    }
     if (enable == !!ctx->ass_renderer)
         return;
     if (ctx->ass_renderer) {
@@ -573,6 +586,7 @@ struct ass_event_layout {
     int valign;
     bool is_explicit;
     bool detect_collisions;
+    bool hidden;
     char *orig_text;
     char *render_text;
     int render_margin_v;
@@ -824,7 +838,8 @@ static bool stabilize_layer_collision_order(void *tmp,
                 int n_group = 0;
                 bool out_of_order = false;
                 for (int i = start; i < end; i++) {
-                    if (active[i].is_explicit || !active[i].detect_collisions ||
+                    if (active[i].hidden || active[i].is_explicit ||
+                        !active[i].detect_collisions ||
                         active[i].valign != valigns[v])
                         continue;
                     if (n_group > 0 &&
@@ -861,18 +876,25 @@ ASS_Image *mp_ass_render_frame(
     long long prune_delay = opts ? opts->prune_delay : -1;
     double font_scale = opts ? opts->font_scale : 1.0;
     bool preserve_layout = opts ? opts->preserve_layout : false;
+    enum mp_ass_event_filter event_filter =
+        opts ? opts->event_filter : MP_ASS_EVENT_ALL;
+    bool defer_prune = opts ? opts->defer_prune : false;
+    int unscaled_default_margin_v =
+        opts ? opts->unscaled_default_margin_v : 0;
 #if LIBASS_VERSION < 0x01703010
     (void)prune_delay;
 #endif
     // No packet parsing or decoder callbacks can run while the caller holds
-    // its lock. Active events may receive temporary Text, MarginV, or ReadOrder
-    // overrides during rendering and are restored before pruning.
+    // its lock. Active events may receive temporary Text, MarginV, ReadOrder,
+    // or Duration overrides during rendering and are restored before pruning.
     void *tmp = NULL;
     struct ass_event_layout *active = NULL;
     int n_active = 0;
+    int n_kept = 0;
     bool need_override = false;
+    bool need_layout = preserve_layout || event_filter != MP_ASS_EVENT_ALL;
 
-    if (track->n_events && (num_replacements || preserve_layout)) {
+    if (track->n_events && (num_replacements || need_layout)) {
         for (int n = 0; n < track->n_events; n++) {
             ASS_Event *event = &track->events[n];
             if (ts >= event->Start && ts < event->Start + event->Duration)
@@ -891,7 +913,7 @@ ASS_Image *mp_ass_render_frame(
             char *rtext = replacement_text(replacements, num_replacements, event);
             if (rtext != event->Text)
                 need_override = true;
-            struct ass_event_layout item = preserve_layout
+            struct ass_event_layout item = need_layout
                 ? inspect_ass_event_layout(track, event, rtext, n)
                 : (struct ass_event_layout){
                     .index = n,
@@ -900,43 +922,91 @@ ASS_Image *mp_ass_render_frame(
                     .render_margin_v = event->MarginV,
                     .render_read_order = event->ReadOrder,
                 };
-            if (preserve_layout && !item.is_explicit &&
-                (item.valign == VALIGN_SUB || item.valign == VALIGN_TOP) &&
-                item.orig_margin_v > 0)
-            {
-                int scaled = scale_ass_margin_v(item.orig_margin_v,
-                                                track->PlayResY, font_scale);
-                if (scaled != item.orig_margin_v) {
-                    item.render_margin_v = scaled;
-                    need_override = true;
+            bool is_bottom = !item.is_explicit && item.valign == VALIGN_SUB;
+            bool keep = event_filter == MP_ASS_EVENT_ALL ||
+                        (event_filter == MP_ASS_EVENT_BOTTOM_ONLY && is_bottom) ||
+                        (event_filter == MP_ASS_EVENT_NON_BOTTOM_ONLY && !is_bottom);
+            if (!keep) {
+                item.hidden = true;
+                need_override = true;
+            } else {
+                n_kept++;
+                if (event_filter == MP_ASS_EVENT_NON_BOTTOM_ONLY) {
+                    if (unscaled_default_margin_v > 0 && event->MarginV == 0) {
+                        item.render_margin_v = unscaled_default_margin_v;
+                        need_override = true;
+                    }
+                } else if (preserve_layout && !item.is_explicit &&
+                           (item.valign == VALIGN_SUB || item.valign == VALIGN_TOP) &&
+                           item.orig_margin_v > 0)
+                {
+                    int scaled = scale_ass_margin_v(item.orig_margin_v,
+                                                    track->PlayResY, font_scale);
+                    if (scaled != item.orig_margin_v) {
+                        item.render_margin_v = scaled;
+                        need_override = true;
+                    }
                 }
             }
             active[pos++] = item;
         }
-        if (preserve_layout &&
+        if (event_filter != MP_ASS_EVENT_ALL && n_kept == 0) {
+            if (changed)
+                *changed = 0;
+#if LIBASS_VERSION >= 0x01703010
+            if (!defer_prune) {
+                ass_configure_prune(track, prune_delay);
+                if (prune_delay >= 0)
+                    ass_prune_events(track, ts - prune_delay);
+            }
+#endif
+            talloc_free(tmp);
+            return NULL;
+        }
+        if (preserve_layout && event_filter != MP_ASS_EVENT_NON_BOTTOM_ONLY &&
             stabilize_layer_collision_order(tmp, active, n_active))
         {
             need_override = true;
         }
+    } else if (event_filter != MP_ASS_EVENT_ALL) {
+        if (changed)
+            *changed = 0;
+#if LIBASS_VERSION >= 0x01703010
+        if (!defer_prune) {
+            ass_configure_prune(track, prune_delay);
+            if (prune_delay >= 0)
+                ass_prune_events(track, ts - prune_delay);
+        }
+#endif
+        return NULL;
     }
 
     int *saved_margin_v = NULL;
     int *saved_read_order = NULL;
-    if (need_override) {
+    long long *saved_duration = NULL;
+    if (need_override || defer_prune) {
 #if LIBASS_VERSION >= 0x01703010
         // libass may compact/free events during rendering. Delay that until
         // canonical fields are restored, preserving the user's prune policy.
         ass_configure_prune(track, -1);
 #endif
+    }
+    if (need_override) {
         saved_margin_v = talloc_array(tmp, int, n_active);
         saved_read_order = talloc_array(tmp, int, n_active);
+        saved_duration = talloc_array(tmp, long long, n_active);
         for (int i = 0; i < n_active; i++) {
             ASS_Event *event = &track->events[active[i].index];
             saved_margin_v[i] = event->MarginV;
             saved_read_order[i] = event->ReadOrder;
-            event->Text = active[i].render_text;
-            event->MarginV = active[i].render_margin_v;
-            event->ReadOrder = active[i].render_read_order;
+            saved_duration[i] = event->Duration;
+            if (active[i].hidden) {
+                event->Duration = 0;
+            } else {
+                event->Text = active[i].render_text;
+                event->MarginV = active[i].render_margin_v;
+                event->ReadOrder = active[i].render_read_order;
+            }
         }
     }
 
@@ -948,13 +1018,16 @@ ASS_Image *mp_ass_render_frame(
             event->Text = active[i].orig_text;
             event->MarginV = saved_margin_v[i];
             event->ReadOrder = saved_read_order[i];
+            event->Duration = saved_duration[i];
         }
+    }
 #if LIBASS_VERSION >= 0x01703010
+    if ((need_override || defer_prune) && !defer_prune) {
         ass_configure_prune(track, prune_delay);
         if (prune_delay >= 0)
             ass_prune_events(track, ts - prune_delay);
-#endif
     }
+#endif
     talloc_free(tmp);
     return images;
 }
@@ -1152,13 +1225,12 @@ static float get_libass_scale_height(struct mp_osd_res *dim, bool use_margins)
         return MPMIN(dim->h, dim->w / vidw * vidh);
 }
 
-static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
-                          bool converted, ASS_Track *track)
+static double configure_ass_renderer(struct sd *sd, ASS_Renderer *priv,
+                                     struct mp_osd_res *dim, bool converted,
+                                     bool apply_user_scale)
 {
     struct mp_subtitle_opts *opts = sd->opts;
     struct mp_subtitle_shared_opts *shared_opts = sd->shared_opts;
-    struct sd_ass_priv *ctx = sd->priv;
-    ASS_Renderer *priv = ctx->ass_renderer;
 
     ass_set_frame_size(priv, dim->w, dim->h);
     ass_set_margins(priv, dim->mt, dim->mb, dim->ml, dim->mr);
@@ -1183,12 +1255,15 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
         set_use_margins = opts->ass_use_margins;
     }
     if (converted || shared_opts->ass_style_override[sd->order]) {
-        if (shared_opts->sub_pos_mode[sd->order] != SUB_POSITION_RELATIVE)
+        if (apply_user_scale &&
+            shared_opts->sub_pos_mode[sd->order] != SUB_POSITION_RELATIVE)
             set_sub_pos = 100.0f - shared_opts->sub_pos[sd->order];
         set_line_spacing = opts->sub_line_spacing;
         set_hinting = opts->sub_hinting;
     }
-    if (total_override || shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_SCALE) {
+    if (apply_user_scale &&
+        (total_override || shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_SCALE))
+    {
         set_font_scale = shared_opts->sub_scale[sd->order];
     }
     if (set_scale_with_window) {
@@ -1228,14 +1303,47 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
     mp_ass_set_style(&style, MP_ASS_FONT_PLAYRESY, opts->sub_style);
     ass_set_selective_style_override(priv, &style);
     free(style.FontName);
+    ass_set_font_scale(priv, set_font_scale);
+    ass_set_hinting(priv, set_hinting);
+    ass_set_line_spacing(priv, set_line_spacing);
+    return set_font_scale;
+}
+
+static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
+                          bool converted, ASS_Track *track)
+{
+    struct mp_subtitle_opts *opts = sd->opts;
+    struct mp_subtitle_shared_opts *shared_opts = sd->shared_opts;
+    struct sd_ass_priv *ctx = sd->priv;
+
+    double set_font_scale = configure_ass_renderer(
+        sd, ctx->ass_renderer, dim, converted, true);
+    ctx->ass_font_scale = set_font_scale;
+    ctx->ass_base_font_scale = 1.0;
+    {
+        bool total_override = converted ||
+            shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_FORCE;
+        bool use_margins = total_override ? opts->sub_use_margins : opts->ass_use_margins;
+        bool scale_with_window = total_override
+            ? opts->sub_scale_with_window : opts->ass_scale_with_window;
+        bool scale_by_window = total_override ? opts->sub_scale_by_window : true;
+        if (scale_with_window) {
+            ctx->ass_base_font_scale *=
+                dim->h / MPMAX(get_libass_scale_height(dim, use_margins), 1);
+        }
+        if (!scale_by_window) {
+            double factor = dim->h / 720.0;
+            if (factor != 0.0)
+                ctx->ass_base_font_scale /= factor;
+        }
+    }
+    ctx->converted_unscaled_margin_v = 0;
+    ctx->ass_unscaled_configured = false;
+
     if (converted && track->default_style < track->n_styles) {
         mp_ass_set_style(track->styles + track->default_style,
                          track->PlayResY, opts->sub_style);
     }
-    ass_set_font_scale(priv, set_font_scale);
-    ass_set_hinting(priv, set_hinting);
-    ass_set_line_spacing(priv, set_line_spacing);
-    ctx->ass_font_scale = set_font_scale;
     ctx->ass_preserve_layout =
         !converted &&
         shared_opts->ass_style_override[sd->order] != ASS_STYLE_OVERRIDE_NONE;
@@ -1275,6 +1383,11 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
             // ffmpeg and mpv use a default PlayResX of 384 when it is not known,
             // this comes from VSFilter.
             double fix_margins = track->PlayResX / (double)MP_ASS_FONT_PLAYRESX;
+            if (track->default_style >= 0 && track->default_style < track->n_styles) {
+                ctx->converted_unscaled_margin_v = lrint(
+                    track->styles[track->default_style].MarginV *
+                    ctx->ass_base_font_scale);
+            }
             for (int n = 0; n < track->n_styles; n++) {
                 track->styles[n].MarginL = lrint(track->styles[n].MarginL * fix_margins);
                 track->styles[n].MarginR = lrint(track->styles[n].MarginR * fix_margins);
@@ -1401,10 +1514,11 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         configure_ass(sd, &dim, converted, track);
         ctx->ass_configured = true;
     }
+    bool use_storage_size = !converted &&
+        (!shared_opts->ass_style_override[sd->order] ||
+         opts->ass_use_video_data >= 2);
     ass_set_pixel_aspect(renderer, scale);
-    if (!converted && (!shared_opts->ass_style_override[sd->order] ||
-                       opts->ass_use_video_data >= 2))
-    {
+    if (use_storage_size) {
         ass_set_storage_size(renderer, ctx->video_params.w, ctx->video_params.h);
     } else {
         ass_set_storage_size(renderer, 0, 0);
@@ -1414,17 +1528,97 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     if (no_ass)
         fill_plaintext(sd, pts);
 
-    int changed;
-    struct mp_ass_render_opts render_opts = {
-        .replacements = ctx->replacements,
-        .num_replacements = no_ass ? 0 : ctx->num_replacements,
-        .prune_delay = opts->ass_prune_delay * 1000.0,
-        .font_scale = ctx->ass_font_scale,
-        .preserve_layout = ctx->ass_preserve_layout,
-    };
-    ASS_Image *imgs = mp_ass_render_frame(
-        renderer, track, ts, &changed, &render_opts);
-    mp_sub_packer_pack_ass(ctx->packer, &imgs, 1, changed, !converted, format, res);
+    bool bottom_only = shared_opts->sub_adjust_bottom_only && sd->order == 0;
+    if (!bottom_only) {
+        int changed = 0;
+        struct mp_ass_render_opts render_opts = {
+            .replacements = ctx->replacements,
+            .num_replacements = no_ass ? 0 : ctx->num_replacements,
+            .prune_delay = opts->ass_prune_delay * 1000.0,
+            .font_scale = ctx->ass_font_scale,
+            .preserve_layout = ctx->ass_preserve_layout,
+        };
+        ASS_Image *imgs = mp_ass_render_frame(
+            renderer, track, ts, &changed, &render_opts);
+        bool repack = changed || ctx->force_repack || ctx->last_bottom_only;
+        mp_sub_packer_pack_ass(ctx->packer, &imgs, NULL, 1, repack, !converted, format, res);
+        ctx->force_repack = false;
+        ctx->last_bottom_only = false;
+        ctx->had_other_imgs = false;
+        ctx->had_bottom_imgs = false;
+    } else {
+        if (!ctx->ass_renderer_unscaled) {
+            ctx->ass_renderer_unscaled = ass_renderer_init(ctx->ass_library);
+            if (ctx->ass_renderer_unscaled) {
+                mp_ass_configure_fonts(ctx->ass_renderer_unscaled, opts->sub_style,
+                                       sd->global, sd->log);
+                ass_set_cache_limits(ctx->ass_renderer_unscaled,
+                                     opts->sub_glyph_limit,
+                                     opts->sub_bitmap_max_size);
+                ctx->ass_unscaled_configured = false;
+            }
+        }
+        ASS_Renderer *unscaled = ctx->ass_renderer_unscaled;
+        if (unscaled) {
+            if (!ctx->ass_unscaled_configured) {
+                configure_ass_renderer(sd, unscaled, &dim, converted, false);
+                ctx->ass_unscaled_configured = true;
+            }
+            ass_set_pixel_aspect(unscaled, scale);
+            if (use_storage_size) {
+                ass_set_storage_size(unscaled, ctx->video_params.w, ctx->video_params.h);
+            } else {
+                ass_set_storage_size(unscaled, 0, 0);
+            }
+        }
+
+        int changed_other = 0;
+        ASS_Image *other_imgs = NULL;
+        if (unscaled) {
+            struct mp_ass_render_opts other_opts = {
+                .replacements = ctx->replacements,
+                .num_replacements = no_ass ? 0 : ctx->num_replacements,
+                .prune_delay = opts->ass_prune_delay * 1000.0,
+                .font_scale = ctx->ass_base_font_scale,
+                .preserve_layout = false,
+                .event_filter = MP_ASS_EVENT_NON_BOTTOM_ONLY,
+                .defer_prune = true,
+                .unscaled_default_margin_v = converted ? ctx->converted_unscaled_margin_v : 0,
+            };
+            other_imgs = mp_ass_render_frame(
+                unscaled, track, ts, &changed_other, &other_opts);
+        }
+        bool has_other = other_imgs != NULL;
+        if (has_other != ctx->had_other_imgs)
+            changed_other = 1;
+        ctx->had_other_imgs = has_other;
+
+        int changed_bottom = 0;
+        struct mp_ass_render_opts bottom_opts = {
+            .replacements = ctx->replacements,
+            .num_replacements = no_ass ? 0 : ctx->num_replacements,
+            .prune_delay = opts->ass_prune_delay * 1000.0,
+            .font_scale = ctx->ass_font_scale,
+            .preserve_layout = ctx->ass_preserve_layout,
+            .event_filter = MP_ASS_EVENT_BOTTOM_ONLY,
+            .defer_prune = false,
+        };
+        ASS_Image *bottom_imgs = mp_ass_render_frame(
+            renderer, track, ts, &changed_bottom, &bottom_opts);
+        bool has_bottom = bottom_imgs != NULL;
+        if (has_bottom != ctx->had_bottom_imgs)
+            changed_bottom = 1;
+        ctx->had_bottom_imgs = has_bottom;
+
+        ASS_Image *lists[2] = { other_imgs, bottom_imgs };
+        static const bool no_pos[2] = { true, false };
+        bool repack = changed_other || changed_bottom ||
+            ctx->force_repack || !ctx->last_bottom_only;
+        mp_sub_packer_pack_ass(ctx->packer, lists, no_pos, 2, repack,
+                               !converted, format, res);
+        ctx->force_repack = false;
+        ctx->last_bottom_only = true;
+    }
 
 done:
     // mangle_colors() modifies the color field, so copy the thing _before_.
@@ -1790,6 +1984,8 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
             assobjects_init(sd);
         }
         ctx->ass_configured = false; // ass always needs to be reconfigured
+        ctx->ass_unscaled_configured = false;
+        ctx->force_repack = true;
         return CONTROL_OK;
     }
     default:

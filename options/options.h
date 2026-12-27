@@ -165,6 +165,7 @@ struct mp_subtitle_shared_opts {
     float sub_scale[2];
     bool sub_visibility[2];
     int ass_style_override[2];
+    bool sub_adjust_bottom_only;
     int sub_stack_layout;       // enum sub_stack_layout
     int sub_stack_order;        // enum sub_stack_order
     int sub_stack_gap;          // pixels between stacked subs

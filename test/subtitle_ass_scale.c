@@ -309,6 +309,103 @@ static void test_large_margin_clamp_and_pruning(ASS_Library *lib,
     ass_free_track(track);
 }
 
+static void test_bottom_only_event_filtering(ASS_Library *lib,
+                                             ASS_Renderer *scaled_renderer)
+{
+    static const char script[] =
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1920\n"
+        "PlayResY: 1080\n"
+        "ScaledBorderAndShadow: yes\n"
+        "\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: Default,Arial,54,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,20,20,30,1\n"
+        "Style: TopNote,Arial,40,&H0000A0FF,&H0000A0FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,8,20,20,24,1\n"
+        "Style: Sign,Arial,40,&H0000FF00,&H0000FF00,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,4,20,20,20,1\n"
+        "\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Default,,0,0,0,,BOTTOM_DIALOGUE\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,TopNote,,0,0,0,,TOP_TRANSLATOR_NOTE\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Sign,,0,0,0,,{\\pos(320,900)}BOTTOM_HALF_SIGN\n";
+
+    ASS_Renderer *unscaled_renderer = ass_renderer_init(lib);
+    assert(unscaled_renderer);
+    ass_set_frame_size(unscaled_renderer, 1280, 720);
+    ass_set_storage_size(unscaled_renderer, 1280, 720);
+    ass_set_fonts(unscaled_renderer, NULL, "sans-serif",
+                  ASS_FONTPROVIDER_AUTODETECT, NULL, 1);
+
+    ASS_Track *track = load_script(lib, script);
+    int n_events = track->n_events;
+    int n_styles = track->n_styles;
+    ASS_Event *orig_events = talloc_memdup(NULL, track->events,
+                                           n_events * sizeof(*orig_events));
+    ASS_Style *orig_styles = talloc_memdup(NULL, track->styles,
+                                           n_styles * sizeof(*orig_styles));
+
+    ASS_Image *ref = render_scaled(scaled_renderer, track, 1000, 1.0, false, -1);
+    struct color_y_bounds ref_bottom = find_color_y(ref, 0xFFFFFF00u);
+    struct color_y_bounds ref_top = find_color_y(ref, 0xFFA00000u);
+    struct color_y_bounds ref_sign = find_color_y(ref, 0x00FF0000u);
+    assert(ref_bottom.found && ref_top.found && ref_sign.found);
+
+    ass_set_selective_style_override_enabled(
+        unscaled_renderer, ASS_OVERRIDE_BIT_SELECTIVE_FONT_SCALE);
+    ass_set_font_scale(unscaled_renderer, 1.0);
+    int changed_other = 0;
+    struct mp_ass_render_opts other_opts = {
+        .prune_delay = -1,
+        .font_scale = 1.0,
+        .preserve_layout = false,
+        .event_filter = MP_ASS_EVENT_NON_BOTTOM_ONLY,
+        .defer_prune = true,
+    };
+    ASS_Image *other_imgs = mp_ass_render_frame(
+        unscaled_renderer, track, 1000, &changed_other, &other_opts);
+    struct color_y_bounds other_bottom = find_color_y(other_imgs, 0xFFFFFF00u);
+    struct color_y_bounds other_top = find_color_y(other_imgs, 0xFFA00000u);
+    struct color_y_bounds other_sign = find_color_y(other_imgs, 0x00FF0000u);
+    assert(!other_bottom.found);
+    assert(other_top.found && other_top.y_min == ref_top.y_min && other_top.y_max == ref_top.y_max);
+    assert(other_sign.found && other_sign.y_min == ref_sign.y_min && other_sign.y_max == ref_sign.y_max);
+
+    ass_set_selective_style_override_enabled(
+        scaled_renderer, ASS_OVERRIDE_BIT_SELECTIVE_FONT_SCALE);
+    ass_set_font_scale(scaled_renderer, 1.8);
+    int changed_bottom = 0;
+    struct mp_ass_render_opts bottom_opts = {
+        .prune_delay = -1,
+        .font_scale = 1.8,
+        .preserve_layout = true,
+        .event_filter = MP_ASS_EVENT_BOTTOM_ONLY,
+        .defer_prune = false,
+    };
+    ASS_Image *bottom_imgs = mp_ass_render_frame(
+        scaled_renderer, track, 1000, &changed_bottom, &bottom_opts);
+    struct color_y_bounds scaled_bottom = find_color_y(bottom_imgs, 0xFFFFFF00u);
+    struct color_y_bounds scaled_top = find_color_y(bottom_imgs, 0xFFA00000u);
+    struct color_y_bounds scaled_sign = find_color_y(bottom_imgs, 0x00FF0000u);
+    assert(scaled_bottom.found);
+    assert(!scaled_top.found && !scaled_sign.found);
+    assert((scaled_bottom.y_max - scaled_bottom.y_min) >
+           (ref_bottom.y_max - ref_bottom.y_min));
+    assert_track_intact(track, orig_events, n_events, orig_styles, n_styles);
+
+    talloc_free(orig_events);
+    talloc_free(orig_styles);
+    ass_free_track(track);
+    ass_renderer_done(unscaled_renderer);
+}
+
 int main(void)
 {
     ASS_Library *lib = ass_library_init();
@@ -325,6 +422,7 @@ int main(void)
     test_top_aligned_bilingual(lib, renderer);
     test_staggered_start_and_positioned_sign(lib, renderer);
     test_large_margin_clamp_and_pruning(lib, renderer);
+    test_bottom_only_event_filtering(lib, renderer);
 
     ass_renderer_done(renderer);
     ass_library_done(lib);

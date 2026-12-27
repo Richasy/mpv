@@ -363,20 +363,42 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
     return res;
 }
 
-// Compute the bounding box (min_y, max_y+h) of a sub_bitmaps.
-static void get_sub_bbox_y(struct sub_bitmaps *imgs, int *out_top, int *out_bottom)
+// Compute the bounding box (min_y, max_y+h) of adjustable parts in a sub_bitmaps.
+static bool get_sub_adjustable_bbox_y(struct sub_bitmaps *imgs,
+                                      bool respect_protected,
+                                      int *out_top, int *out_bottom)
 {
     int top = INT_MAX, bottom = INT_MIN;
+    bool found = false;
     for (int i = 0; i < imgs->num_parts; i++) {
         struct sub_bitmap *p = &imgs->parts[i];
+        if (respect_protected && p->no_pos_adjust)
+            continue;
         if (p->y < top)
             top = p->y;
         int pb = p->y + p->dh;
         if (pb > bottom)
             bottom = pb;
+        found = true;
     }
-    *out_top = top;
-    *out_bottom = bottom;
+    if (found) {
+        *out_top = top;
+        *out_bottom = bottom;
+    }
+    return found;
+}
+
+static void shift_sub_parts_y(struct sub_bitmaps *imgs,
+                              bool respect_protected,
+                              int dy)
+{
+    if (dy == 0)
+        return;
+    for (int i = 0; i < imgs->num_parts; i++) {
+        if (respect_protected && imgs->parts[i].no_pos_adjust)
+            continue;
+        imgs->parts[i].y += dy;
+    }
 }
 
 static float subtitle_layout_position(struct mp_subtitle_shared_opts *opts,
@@ -398,6 +420,8 @@ static void apply_sub_stack_layout(struct osd_state *osd,
     if (layout == SUB_STACK_NONE)
         return;
 
+    bool primary_protect = shared->sub_adjust_bottom_only;
+
     // Find primary (OSDTYPE_SUB) and secondary (OSDTYPE_SUB2) bitmaps.
     struct sub_bitmaps *primary = NULL, *secondary = NULL;
     for (int i = 0; i < list->num_items; i++) {
@@ -407,22 +431,27 @@ static void apply_sub_stack_layout(struct osd_state *osd,
             secondary = list->items[i];
     }
 
+    int dummy_top, dummy_bottom;
+    bool primary_has_adjustable = primary && primary->num_parts > 0 &&
+        get_sub_adjustable_bbox_y(primary, primary_protect, &dummy_top, &dummy_bottom);
+    bool secondary_has_parts = secondary && secondary->num_parts > 0;
+
     // Need both subtitles for stacking to have any effect.
-    if (!primary || !secondary ||
-        primary->num_parts == 0 || secondary->num_parts == 0)
+    if (!primary_has_adjustable || !secondary_has_parts)
     {
         // Even with only one subtitle visible, apply margin positioning
         // so its position matches the stacking layout expectation.
         struct sub_bitmaps *solo = NULL;
-        if (primary && primary->num_parts > 0)
+        bool solo_protect = false;
+        if (primary_has_adjustable) {
             solo = primary;
-        else if (secondary && secondary->num_parts > 0)
+            solo_protect = primary_protect;
+        } else if (secondary_has_parts) {
             solo = secondary;
+        }
 
         if (!solo)
             return;
-
-        float margin = shared->sub_stack_margin;
 
         if (layout == SUB_STACK_BOTTOM) {
             if (solo == secondary) {
@@ -431,31 +460,28 @@ static void apply_sub_stack_layout(struct osd_state *osd,
                 float pri_pos = subtitle_layout_position(shared, 0);
                 float sec_pos = subtitle_layout_position(shared, 1);
                 int dy = (int)((pri_pos - sec_pos) / 100.0f * res.h);
-                for (int i = 0; i < solo->num_parts; i++)
-                    solo->parts[i].y += dy;
+                shift_sub_parts_y(solo, solo_protect, dy);
             }
             // primary alone: already at its sub-pos default position
         } else if (layout == SUB_STACK_TOP) {
             int solo_top, solo_bottom;
-            get_sub_bbox_y(solo, &solo_top, &solo_bottom);
+            get_sub_adjustable_bbox_y(solo, solo_protect, &solo_top, &solo_bottom);
             float sub_pos = subtitle_layout_position(shared, 0);
             int mirror_offset = (int)((100.0f - sub_pos) / 100.0f * res.h);
             int target_top = res.mt + mirror_offset;
             int dy = target_top - solo_top;
-            for (int i = 0; i < solo->num_parts; i++)
-                solo->parts[i].y += dy;
+            shift_sub_parts_y(solo, solo_protect, dy);
         } else if (layout == SUB_STACK_SPLIT) {
             // Split: secondary alone goes to top, mirroring primary's sub-pos.
             // sub_pos 100 = default bottom edge, so top mirror offset = (100 - sub_pos) / 100 * h
             if (solo == secondary) {
                 float sub_pos = subtitle_layout_position(shared, 0);
                 int solo_top, solo_bottom;
-                get_sub_bbox_y(solo, &solo_top, &solo_bottom);
+                get_sub_adjustable_bbox_y(solo, solo_protect, &solo_top, &solo_bottom);
                 int mirror_offset = (int)((100.0f - sub_pos) / 100.0f * res.h);
                 int target_top = res.mt + mirror_offset;
                 int dy = target_top - solo_top;
-                for (int i = 0; i < solo->num_parts; i++)
-                    solo->parts[i].y += dy;
+                shift_sub_parts_y(solo, solo_protect, dy);
             }
             // primary alone stays at its sub-pos position (already rendered)
         }
@@ -481,11 +507,12 @@ static void apply_sub_stack_layout(struct osd_state *osd,
         edge_sub = top_sub;
         inner_sub = bottom_sub;
     }
+    bool edge_protect = primary_protect && edge_sub == primary;
+    bool inner_protect = primary_protect && inner_sub == primary;
 
     int edge_top, edge_bottom, inner_top, inner_bottom;
-    get_sub_bbox_y(edge_sub, &edge_top, &edge_bottom);
-    get_sub_bbox_y(inner_sub, &inner_top, &inner_bottom);
-    int inner_height = inner_bottom - inner_top;
+    get_sub_adjustable_bbox_y(edge_sub, edge_protect, &edge_top, &edge_bottom);
+    get_sub_adjustable_bbox_y(inner_sub, inner_protect, &inner_top, &inner_bottom);
 
     if (layout == SUB_STACK_BOTTOM) {
         // Bottom stacking: edge sub stays at bottom, inner sub placed above it.
@@ -494,16 +521,14 @@ static void apply_sub_stack_layout(struct osd_state *osd,
         // margin 100 = default bottom position (no shift).
         // margin < 100 = push upward, margin > 100 = push downward.
         int margin_shift = (int)((margin - 100.0f) / 100.0f * res.h);
-        for (int i = 0; i < edge_sub->num_parts; i++)
-            edge_sub->parts[i].y += margin_shift;
+        shift_sub_parts_y(edge_sub, edge_protect, margin_shift);
         edge_top += margin_shift;
         edge_bottom += margin_shift;
 
         // Place inner sub above the edge sub.
         int target_inner_bottom = edge_top - gap;
         int dy = target_inner_bottom - inner_bottom;
-        for (int i = 0; i < inner_sub->num_parts; i++)
-            inner_sub->parts[i].y += dy;
+        shift_sub_parts_y(inner_sub, inner_protect, dy);
 
     } else if (layout == SUB_STACK_TOP) {
         // Top stacking: edge sub at top, inner sub placed below it.
@@ -515,16 +540,14 @@ static void apply_sub_stack_layout(struct osd_state *osd,
         // Position edge subtitle at the top area.
         int target_edge_top = res.mt + mirror_offset;
         int dy_edge = target_edge_top - edge_top;
-        for (int i = 0; i < edge_sub->num_parts; i++)
-            edge_sub->parts[i].y += dy_edge;
+        shift_sub_parts_y(edge_sub, edge_protect, dy_edge);
         edge_top += dy_edge;
         edge_bottom += dy_edge;
 
         // Place inner sub below the edge sub.
         int target_inner_top = edge_bottom + gap;
         int dy_inner = target_inner_top - inner_top;
-        for (int i = 0; i < inner_sub->num_parts; i++)
-            inner_sub->parts[i].y += dy_inner;
+        shift_sub_parts_y(inner_sub, inner_protect, dy_inner);
 
     } else if (layout == SUB_STACK_SPLIT) {
         // Split: primary stays at its sub-pos position (already rendered),
@@ -534,11 +557,10 @@ static void apply_sub_stack_layout(struct osd_state *osd,
         int mirror_offset = (int)((100.0f - sub_pos) / 100.0f * res.h);
 
         int sec_top, sec_bottom;
-        get_sub_bbox_y(secondary, &sec_top, &sec_bottom);
+        get_sub_adjustable_bbox_y(secondary, false, &sec_top, &sec_bottom);
         int target_top = res.mt + mirror_offset;
         int dy = target_top - sec_top;
-        for (int i = 0; i < secondary->num_parts; i++)
-            secondary->parts[i].y += dy;
+        shift_sub_parts_y(secondary, false, dy);
     }
 }
 
@@ -554,8 +576,27 @@ static void apply_sub_position(struct mp_subtitle_shared_opts *opts,
             continue;
 
         int offset = lrint((opts->sub_pos[order] - 100.0) * res.h / 100.0);
-        for (int i = 0; i < imgs->num_parts; i++)
-            imgs->parts[i].y += offset;
+        if (offset == 0)
+            continue;
+
+        bool bottom_only = opts->sub_adjust_bottom_only && order == 0;
+        if (!bottom_only) {
+            shift_sub_parts_y(imgs, false, offset);
+            continue;
+        }
+
+        int top, bottom;
+        if (!get_sub_adjustable_bbox_y(imgs, true, &top, &bottom))
+            continue;
+
+        int clamped = offset;
+        if (res.h > 0) {
+            if (clamped < 0 && top + clamped < 0)
+                clamped = top > 0 ? -top : 0;
+            else if (clamped > 0 && bottom + clamped > res.h)
+                clamped = bottom < res.h ? res.h - bottom : 0;
+        }
+        shift_sub_parts_y(imgs, true, clamped);
     }
 }
 
@@ -570,7 +611,8 @@ static void apply_sub_position(struct mp_subtitle_shared_opts *opts,
 static void apply_sub_avoid_bottom(struct sub_bitmap_list *list,
                                    struct mp_osd_res res,
                                    int reserved_px,
-                                   int stack_layout)
+                                   int stack_layout,
+                                   bool primary_bottom_only)
 {
     if (reserved_px <= 0 || res.h <= 0)
         return;
@@ -597,10 +639,11 @@ static void apply_sub_avoid_bottom(struct sub_bitmap_list *list,
                 secondary = sb;
         }
 
-        if (primary && secondary) {
-            int p_top, p_bottom, s_top, s_bottom;
-            get_sub_bbox_y(primary, &p_top, &p_bottom);
-            get_sub_bbox_y(secondary, &s_top, &s_bottom);
+        int p_top, p_bottom, s_top, s_bottom;
+        if (primary && secondary &&
+            get_sub_adjustable_bbox_y(primary, primary_bottom_only, &p_top, &p_bottom) &&
+            get_sub_adjustable_bbox_y(secondary, false, &s_top, &s_bottom))
+        {
             int top = MPMIN(p_top, s_top);
             int bottom = MPMAX(p_bottom, s_bottom);
 
@@ -620,10 +663,8 @@ static void apply_sub_avoid_bottom(struct sub_bitmap_list *list,
             if (shift <= 0)
                 return;
 
-            for (int j = 0; j < primary->num_parts; j++)
-                primary->parts[j].y -= shift;
-            for (int j = 0; j < secondary->num_parts; j++)
-                secondary->parts[j].y -= shift;
+            shift_sub_parts_y(primary, primary_bottom_only, -shift);
+            shift_sub_parts_y(secondary, false, -shift);
             return;
         }
         // Only one of the two visible: fall through to per-sub handling.
@@ -637,8 +678,10 @@ static void apply_sub_avoid_bottom(struct sub_bitmap_list *list,
         if (sb->num_parts == 0)
             continue;
 
+        bool protect = primary_bottom_only && sb->render_index == OSDTYPE_SUB;
         int top, bottom;
-        get_sub_bbox_y(sb, &top, &bottom);
+        if (!get_sub_adjustable_bbox_y(sb, protect, &top, &bottom))
+            continue;
 
         // Skip top-anchored subs (entirely in the upper half of the frame).
         if (bottom <= res.h / 2)
@@ -659,8 +702,7 @@ static void apply_sub_avoid_bottom(struct sub_bitmap_list *list,
         if (shift <= 0)
             continue;
 
-        for (int j = 0; j < sb->num_parts; j++)
-            sb->parts[j].y -= shift;
+        shift_sub_parts_y(sb, protect, -shift);
     }
 }
 
@@ -737,7 +779,8 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
     m_config_cache_update(osd->sub_avoid_opts_cache);
     apply_sub_avoid_bottom(list, res,
                            osd->sub_avoid_opts->sub_avoid_bottom_px,
-                           osd->sub_shared_opts->sub_stack_layout);
+                           osd->sub_shared_opts->sub_stack_layout,
+                           osd->sub_shared_opts->sub_adjust_bottom_only);
 
     double elapsed = MP_TIME_NS_TO_MS(mp_time_ns() - start_time);
     bool slow = elapsed > 5;

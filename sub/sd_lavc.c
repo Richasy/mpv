@@ -17,6 +17,7 @@
 
 #include <stdlib.h>
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 
 #include <libavcodec/avcodec.h>
@@ -658,6 +659,11 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d,
         h = MPMAX(priv->video_params.h, current->src_h);
     }
 
+    bool bottom_only = shared_opts->sub_adjust_bottom_only && sd->order == 0;
+    for (int n = 0; n < res->num_parts; n++) {
+        res->parts[n].no_pos_adjust = bottom_only && (res->parts[n].y < h / 2);
+    }
+
     if (shared_opts->sub_pos_mode[sd->order] != SUB_POSITION_RELATIVE &&
         shared_opts->sub_pos[sd->order] != 100.0f && shared_opts->ass_style_override[sd->order]) {
         float offset = (100.0f - shared_opts->sub_pos[sd->order]) / 100.0f * h;
@@ -679,17 +685,88 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d,
     osd_rescale_bitmaps(res, w, h, d, video_par);
 
     if (shared_opts->sub_scale[sd->order] != 1.0 && shared_opts->ass_style_override[sd->order]) {
-        for (int n = 0; n < res->num_parts; n++) {
-            struct sub_bitmap *sub = &res->parts[n];
+        if (!bottom_only) {
+            for (int n = 0; n < res->num_parts; n++) {
+                struct sub_bitmap *sub = &res->parts[n];
 
-            float shit = (shared_opts->sub_scale[sd->order] - 1.0f) / 2;
+                float shit = (shared_opts->sub_scale[sd->order] - 1.0f) / 2;
 
-            // Fortunately VO isn't supposed to give a FUCKING FUCK about
-            // whether the sub might e.g. go outside of the screen.
-            sub->x -= sub->dw * shit;
-            sub->y -= sub->dh * shit;
-            sub->dw += sub->dw * shit * 2;
-            sub->dh += sub->dh * shit * 2;
+                // Fortunately VO isn't supposed to give a FUCKING FUCK about
+                // whether the sub might e.g. go outside of the screen.
+                sub->x -= sub->dw * shit;
+                sub->y -= sub->dh * shit;
+                sub->dw += sub->dw * shit * 2;
+                sub->dh += sub->dh * shit * 2;
+            }
+        } else {
+            int gx0 = INT_MAX, gy0 = INT_MAX, gx1 = INT_MIN, gy1 = INT_MIN;
+            bool has_bottom = false;
+            for (int n = 0; n < res->num_parts; n++) {
+                struct sub_bitmap *sub = &res->parts[n];
+                if (sub->no_pos_adjust || sub->dw <= 0 || sub->dh <= 0)
+                    continue;
+                gx0 = MPMIN(gx0, sub->x);
+                gy0 = MPMIN(gy0, sub->y);
+                gx1 = MPMAX(gx1, sub->x + sub->dw);
+                gy1 = MPMAX(gy1, sub->y + sub->dh);
+                has_bottom = true;
+            }
+            if (has_bottom && shared_opts->sub_scale[sd->order] > 0.0f) {
+                double eff_scale = shared_opts->sub_scale[sd->order];
+                int group_w = gx1 - gx0;
+                int group_h = gy1 - gy0;
+                if (group_w > 0 && d.w > 0 && group_w * eff_scale > d.w)
+                    eff_scale = (double)d.w / group_w;
+                if (group_h > 0 && d.h > 0 && group_h * eff_scale > d.h)
+                    eff_scale = (double)d.h / group_h;
+
+                // Anchor horizontally at group center and vertically at the
+                // bottom baseline so enlarging grows upward without pushing
+                // multi-line bitmaps into each other or off-screen.
+                double cx = (gx0 + gx1) * 0.5;
+                double anchor_y = gy1;
+                int sx0 = INT_MAX, sy0 = INT_MAX, sx1 = INT_MIN, sy1 = INT_MIN;
+                for (int n = 0; n < res->num_parts; n++) {
+                    struct sub_bitmap *sub = &res->parts[n];
+                    if (sub->no_pos_adjust || sub->dw <= 0 || sub->dh <= 0)
+                        continue;
+                    int nx0 = lrint(cx + (sub->x - cx) * eff_scale);
+                    int nx1 = lrint(cx + (sub->x + sub->dw - cx) * eff_scale);
+                    int ny0 = lrint(anchor_y + (sub->y - anchor_y) * eff_scale);
+                    int ny1 = lrint(anchor_y + (sub->y + sub->dh - anchor_y) * eff_scale);
+                    sub->x = nx0;
+                    sub->y = ny0;
+                    sub->dw = MPMAX(1, nx1 - nx0);
+                    sub->dh = MPMAX(1, ny1 - ny0);
+                    sx0 = MPMIN(sx0, sub->x);
+                    sy0 = MPMIN(sy0, sub->y);
+                    sx1 = MPMAX(sx1, sub->x + sub->dw);
+                    sy1 = MPMAX(sy1, sub->y + sub->dh);
+                }
+
+                int dx = 0, dy = 0;
+                if (d.w > 0) {
+                    if (sx0 < 0)
+                        dx = -sx0;
+                    else if (sx1 > d.w)
+                        dx = d.w - sx1;
+                }
+                if (d.h > 0) {
+                    if (sy0 < 0)
+                        dy = -sy0;
+                    else if (sy1 > d.h)
+                        dy = d.h - sy1;
+                }
+                if (dx != 0 || dy != 0) {
+                    for (int n = 0; n < res->num_parts; n++) {
+                        struct sub_bitmap *sub = &res->parts[n];
+                        if (sub->no_pos_adjust)
+                            continue;
+                        sub->x += dx;
+                        sub->y += dy;
+                    }
+                }
+            }
         }
     }
 
@@ -703,7 +780,8 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d,
             struct sub_bitmap *b = &priv->prevret[n];
 
             if (a->x != b->x || a->y != b->y ||
-                a->dw != b->dw || a->dh != b->dh)
+                a->dw != b->dw || a->dh != b->dh ||
+                a->no_pos_adjust != b->no_pos_adjust)
             {
                 res->change_id++;
                 break;

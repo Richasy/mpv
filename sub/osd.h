@@ -51,6 +51,10 @@ struct sub_bitmap {
     // with the bitmap pointer.)
     int src_x, src_y;
 
+    // When true, post-layout position/stack/avoid-bottom shifts skip this part
+    // (used by --sub-adjust-bottom-only for top notes and positioned signs).
+    bool no_pos_adjust;
+
     union {
         struct {
             uint32_t color;

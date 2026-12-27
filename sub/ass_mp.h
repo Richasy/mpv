@@ -45,12 +45,21 @@ struct osd_style_opts;
 struct mp_log;
 struct sub_text_replacement;
 
+enum mp_ass_event_filter {
+    MP_ASS_EVENT_ALL = 0,
+    MP_ASS_EVENT_BOTTOM_ONLY,
+    MP_ASS_EVENT_NON_BOTTOM_ONLY,
+};
+
 struct mp_ass_render_opts {
     const struct sub_text_replacement *replacements;
     int num_replacements;
     long long prune_delay;
     double font_scale;
     bool preserve_layout;
+    enum mp_ass_event_filter event_filter;
+    bool defer_prune;
+    int unscaled_default_margin_v;
 };
 
 uint64_t mp_ass_event_id(const ASS_Event *event);

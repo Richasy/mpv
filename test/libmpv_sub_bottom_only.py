@@ -601,6 +601,485 @@ def test_ass_interleaved_and_many_runs(mpv, tmpdir: Path):
             mpv.mpv_terminate_destroy(ctx)
 
 
+def test_ass_explicit_bottom_subtitles(mpv, tmpdir: Path):
+    # Case 1: Dual-layer positioned OP lyrics (top + bottom), mid-screen title,
+    # bottom-left corner logo, and rotated bottom sign.
+    dual_pos = tmpdir / "dual_pos_op.ass"
+    dual_pos.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: Lyric,Arial,44,&H00FFFFFF,&H00FFFFFF,&H000000FF,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,3,0,2,20,20,20,1\n"
+        "Style: MidTitle,Arial,36,&H00FFFF00,&H00FFFF00,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,5,20,20,20,1\n"
+        "Style: Logo,Arial,30,&H0000FF00,&H0000FF00,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,0,0,4,20,20,20,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Lyric,,0,0,0,,{\\an8\\pos(640,30)\\bord6\\3c&H000000&}TOP OP LYRIC\n"
+        "Dialogue: 1,0:00:00.00,0:00:08.00,Lyric,,0,0,0,,{\\an8\\pos(640,30)\\bord3\\3c&H0000FF&}TOP OP LYRIC\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,MidTitle,,0,0,0,,{\\an5\\pos(640,410)}MID TITLE\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Logo,,0,0,0,,{\\pos(110,650)}LOGO\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Logo,,0,0,0,,{\\frz25\\an5\\pos(1120,640)}TILT\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Lyric,,0,0,0,,{\\an2\\pos(640,695)\\bord6\\3c&H000000&}BOTTOM OP LYRIC LINE\n"
+        "Dialogue: 1,0:00:00.00,0:00:08.00,Lyric,,0,0,0,,{\\an2\\pos(640,695)\\bord3\\3c&H0000FF&}BOTTOM OP LYRIC LINE\n",
+        encoding="utf-8",
+    )
+
+    is_red = lambda r, g, b: r > 160 and g < 70 and b < 70
+    for force_rgba in (False, True):
+        ctx = open_fixture(mpv, dual_pos, force_rgba=force_rgba)
+        try:
+            w, h, st, base = snap(mpv, ctx, 100, 1.0, False)
+            _, top_px, top_h = region_stats(w, h, st, base, 0, 0, w, 140)
+            _, mid_px, mid_h = region_stats(w, h, st, base, 300, 350, 980, 470)
+            _, logo_px, logo_h = region_stats(w, h, st, base, 0, 580, 260, h)
+            _, tilt_px, tilt_h = region_stats(w, h, st, base, 1020, 560, w, h)
+            bot_b, bot_px, _ = region_stats(w, h, st, base, 280, 580, 1000, h)
+            bot_red_b, bot_red_px = color_stats(w, h, st, base, 280, 580, 1000, h, is_red)
+            assert top_px > 50 and mid_px > 50 and logo_px > 50 and tilt_px > 50
+            assert bot_px > 100 and bot_red_px > 100
+
+            # Position shift (sub-pos=78, scale=1.0): bottom dual-layer lyric moves up ~22%,
+            # while top lyric, mid-screen title, corner logo, and tilted sign stay pixel-identical.
+            _, _, _, moved = snap(mpv, ctx, 78, 1.0, True)
+            _, _, top_mv = region_stats(w, h, st, moved, 0, 0, w, 140)
+            _, _, mid_mv = region_stats(w, h, st, moved, 300, 350, 980, 470)
+            _, _, logo_mv = region_stats(w, h, st, moved, 0, 580, 260, h)
+            _, _, tilt_mv = region_stats(w, h, st, moved, 1020, 560, w, h)
+            bot_mv, _, _ = region_stats(w, h, st, moved, 280, 470, 1000, h)
+            bot_red_mv, bot_red_mv_px = color_stats(w, h, st, moved, 280, 470, 1000, h, is_red)
+            assert top_mv == top_h and mid_mv == mid_h and logo_mv == logo_h and tilt_mv == tilt_h
+            assert bot_mv and abs((bot_b[1] - bot_mv[1]) - round(0.22 * h)) <= 4
+            assert bot_red_mv and bot_red_mv_px >= bot_red_px * 0.9
+
+            # Scale (sub-pos=100, scale=1.5): bottom dual-layer lyric scales sharply and stays anchored.
+            _, _, _, scaled = snap(mpv, ctx, 100, 1.5, True)
+            _, _, top_sc = region_stats(w, h, st, scaled, 0, 0, w, 140)
+            _, _, mid_sc = region_stats(w, h, st, scaled, 300, 350, 980, 470)
+            _, _, logo_sc = region_stats(w, h, st, scaled, 0, 580, 260, h)
+            _, _, tilt_sc = region_stats(w, h, st, scaled, 1020, 560, w, h)
+            bot_sc, bot_sc_px, _ = region_stats(w, h, st, scaled, 260, 520, 1020, h)
+            assert top_sc == top_h and mid_sc == mid_h and logo_sc == logo_h and tilt_sc == tilt_h
+            assert bot_sc and (bot_sc[3] - bot_sc[1]) > (bot_b[3] - bot_b[1]) * 1.3
+            assert bot_sc[3] <= h - 1 and abs(bot_sc[3] - bot_b[3]) <= 4
+            assert bot_sc_px > bot_px * 1.5
+
+            # Clamp downward + large scale inside frame without clipping off glyphs.
+            _, _, _, ref_2x = snap(mpv, ctx, 100, 2.0, True)
+            bot_ref2, bot_ref2_px, _ = region_stats(w, h, st, ref_2x, 260, 480, 1020, h)
+            _, _, _, clamped = snap(mpv, ctx, 130, 2.0, True)
+            _, _, top_cl = region_stats(w, h, st, clamped, 0, 0, w, 140)
+            bot_cl, bot_cl_px, _ = region_stats(w, h, st, clamped, 260, 480, 1020, h)
+            assert top_cl == top_h and bot_ref2 and bot_cl
+            assert abs((bot_cl[3] - bot_cl[1]) - (bot_ref2[3] - bot_ref2[1])) <= 2
+            assert bot_cl_px >= bot_ref2_px * 0.98
+            assert bot_cl[3] > bot_ref2[3] and (bot_cl[3] - bot_ref2[3]) < round(0.15 * h)
+
+            # Control-bar avoidance lifts positioned bottom lyric clear of reserved area.
+            check_rc(mpv.mpv_set_property_string(ctx, b"sub-avoid-bottom-px", b"120"), "avoid")
+            _, _, _, avoided = snap(mpv, ctx, 100, 1.0, True)
+            _, _, top_av = region_stats(w, h, st, avoided, 0, 0, w, 140)
+            bot_av, _, _ = region_stats(w, h, st, avoided, 280, 470, 1000, h)
+            assert top_av == top_h and bot_av and bot_av[3] <= h - 120
+            check_rc(mpv.mpv_set_property_string(ctx, b"sub-avoid-bottom-px", b"0"), "avoid-reset")
+        finally:
+            mpv.mpv_terminate_destroy(ctx)
+
+    # Case 2: Per-syllable bottom karaoke (\an5\pos across horizontal baseline)
+    # + bottom \clip gradient dialogue + {\p0} non-drawing dialogue.
+    karaoke = tmpdir / "karaoke_and_clip.ass"
+    syls = ["K", "A", "R", "A", "O", "K", "E", "X"]
+    k_lines = [
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: K,Arial,44,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,2,0,5,20,20,20,1\n"
+        "Style: ClipSub,Arial,42,&H0000FFFF,&H0000FFFF,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,2,0,2,20,20,76,1\n"
+        "Style: Top,Arial,36,&H0000A0FF,&H0000A0FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Top,,0,0,0,,TOP NOTE\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,ClipSub,,0,0,0,,{\\clip(0,560,1280,660)\\p0}CLIPPED GRADIENT\n"
+    ]
+    for idx, ch in enumerate(syls):
+        x = 310 + idx * 94
+        k_lines.append(
+            f"Dialogue: 0,0:00:00.00,0:00:08.00,K,,0,0,0,,{{\\an5\\pos({x},685)}}{ch}\n"
+        )
+    karaoke.write_text("".join(k_lines), encoding="utf-8")
+
+    for mode in ("relative", "auto"):
+        ctx = open_fixture(mpv, karaoke, force_rgba=False, sub_pos_mode=mode)
+        try:
+            w, h, st, base = snap(mpv, ctx, 100, 1.0, False)
+            _, _, top_h = region_stats(w, h, st, base, 0, 0, w, 140)
+            k_base, k_px, _ = region_stats(w, h, st, base, 0, 560, w, h)
+            assert k_base and k_px > 200
+
+            # Moving up 20%: ALL karaoke syllables and \clip dialogue move together; nothing left behind.
+            _, _, _, up = snap(mpv, ctx, 80, 1.0, True)
+            _, _, top_up = region_stats(w, h, st, up, 0, 0, w, 140)
+            _, leftover_px, _ = region_stats(w, h, st, up, 0, 620, w, h)
+            k_up, k_up_px, _ = region_stats(w, h, st, up, 0, 350, w, 620)
+            assert top_up == top_h
+            assert leftover_px == 0, f"mode={mode}: karaoke/clip left {leftover_px}px at bottom"
+            assert k_up and k_up_px >= k_px * 0.9
+
+            # Scaling 1.4x: karaoke + \clip scale cleanly without clipping or tearing.
+            _, _, _, big = snap(mpv, ctx, 100, 1.4, True)
+            _, _, top_big = region_stats(w, h, st, big, 0, 0, w, 140)
+            k_big, k_big_px, _ = region_stats(w, h, st, big, 0, 420, w, h)
+            assert top_big == top_h
+            assert k_big and (k_big[3] - k_big[1]) > (k_base[3] - k_base[1]) * 1.25
+            assert k_big[3] <= h - 1 and k_big_px > k_px * 1.4
+        finally:
+            mpv.mpv_terminate_destroy(ctx)
+
+    # Case 3: \move bottom slide-in + high-MarginV \an8 + \p1 vector drawing protection
+    # + shrink (0.6x) / restore (1.0x) + wide 2.5x clamp + sub-ass-override=no.
+    edge_sub = tmpdir / "explicit_edges.ass"
+    edge_sub.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: MoveSub,Arial,40,&H0000FFFF,&H0000FFFF,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,2,0,2,20,20,20,1\n"
+        "Style: An8Bot,Arial,40,&H00FF00FF,&H00FF00FF,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,2,0,8,20,20,640,1\n"
+        "Style: Draw,Arial,40,&H0000FF00,&H0000FF00,&H0000FF00,&H00000000,"
+        "0,0,0,0,100,100,0,0,1,0,0,2,20,20,20,1\n"
+        "Style: Top,Arial,36,&H0000A0FF,&H0000A0FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Top,,0,0,0,,{\\an8\\pos(640,30)}TOP LYRIC\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Draw,,0,0,0,,{\\an2\\pos(640,700)\\p1}m 0 0 l 120 0 120 20 0 20\n"
+        "Dialogue: 1,0:00:00.00,0:00:08.00,MoveSub,,0,0,0,,{\\an2\\move(640,660,640,640,0,5000)}WIDE SLIDE BOTTOM SUBTITLE LINE TEST\n"
+        "Dialogue: 1,0:00:00.00,0:00:08.00,An8Bot,,0,0,0,,AN8 PUSHED TO BOTTOM\n",
+        encoding="utf-8",
+    )
+    is_green = lambda r, g, b: g > 180 and r < 80 and b < 80
+    is_yellow = lambda r, g, b: r > 180 and g > 180 and b < 80
+    is_magenta = lambda r, g, b: r > 180 and b > 180 and g < 100
+    ctx = open_fixture(mpv, edge_sub, force_rgba=False)
+    try:
+        w, h, st, b0 = snap(mpv, ctx, 100, 1.0, False)
+        _, _, top_h = region_stats(w, h, st, b0, 0, 0, w, 140)
+        g0, g0_px = color_stats(w, h, st, b0, 500, 660, 780, h, is_green)
+        y0, y0_px = color_stats(w, h, st, b0, 0, 550, w, h, is_yellow)
+        m0, m0_px = color_stats(w, h, st, b0, 0, 550, w, h, is_magenta)
+        assert g0_px > 500 and y0_px > 100 and m0_px > 100
+
+        _, _, _, b1 = snap(mpv, ctx, 78, 1.0, True)
+        _, _, top_1 = region_stats(w, h, st, b1, 0, 0, w, 140)
+        g1, g1_px = color_stats(w, h, st, b1, 500, 660, 780, h, is_green)
+        y1, _ = color_stats(w, h, st, b1, 0, 350, w, 600, is_yellow)
+        m1, _ = color_stats(w, h, st, b1, 0, 350, w, 600, is_magenta)
+        assert top_1 == top_h and g1 == g0 and g1_px == g0_px
+        assert y1 and y1[0] < y0[0] - 120 and m1 and m1[0] < m0[0] - 120
+
+        _, _, _, b_sh = snap(mpv, ctx, 100, 0.6, True)
+        y_sh, _ = color_stats(w, h, st, b_sh, 0, 550, w, h, is_yellow)
+        assert y_sh and (y_sh[1] - y_sh[0]) < (y0[1] - y0[0]) * 0.75
+
+        _, _, _, b_big = snap(mpv, ctx, 100, 2.5, True)
+        def color_bbox(buf, pred):
+            bx0, by0, bx1, by1, cnt = w, h, -1, -1, 0
+            for yy in range(400, h):
+                row = yy * st
+                for xx in range(w):
+                    off = row + xx * 4
+                    if pred(buf[off + 2], buf[off + 1], buf[off]):
+                        cnt += 1
+                        bx0 = min(bx0, xx)
+                        bx1 = max(bx1, xx)
+                        by0 = min(by0, yy)
+                        by1 = max(by1, yy)
+            return ((bx0, by0, bx1, by1) if cnt else None), cnt
+        y_base_box, y_base_px = color_bbox(b0, is_yellow)
+        y_big_box, y_big_px = color_bbox(b_big, is_yellow)
+        assert y_base_box and y_big_box
+        base_aspect = (y_base_box[2] - y_base_box[0]) / max(1, y_base_box[3] - y_base_box[1])
+        big_aspect = (y_big_box[2] - y_big_box[0]) / max(1, y_big_box[3] - y_big_box[1])
+        # Uniform width-clamped scale preserves aspect ratio and leaves positive side margins (no edge clip).
+        assert abs(big_aspect - base_aspect) / base_aspect < 0.08
+        assert y_big_box[0] > 0 and y_big_box[2] < w - 1
+        assert y_big_px > y_base_px * 2.0
+
+        _, _, _, b_bk = snap(mpv, ctx, 100, 1.0, True)
+        y_bk, _ = color_stats(w, h, st, b_bk, 0, 550, w, h, is_yellow)
+        assert y_bk == y0
+
+        # Under sub-ass-override=no, relative sub-pos still shifts bottom explicit subs while scale stays 1.0x.
+        check_rc(mpv.mpv_set_property_string(ctx, b"sub-ass-override", b"no"), "override no")
+        _, _, _, b_no_ref = snap(mpv, ctx, 100, 1.0, False)
+        _, _, top_no_ref = region_stats(w, h, st, b_no_ref, 0, 0, w, 140)
+        y_no_ref, y_no_px = color_stats(w, h, st, b_no_ref, 0, 550, w, h, is_yellow)
+        _, _, _, b_no = snap(mpv, ctx, 80, 1.8, True)
+        _, _, top_no = region_stats(w, h, st, b_no, 0, 0, w, 140)
+        y_no, y_no_moved_px = color_stats(w, h, st, b_no, 0, 350, w, 620, is_yellow)
+        assert top_no == top_no_ref
+        assert y_no and y_no[0] < y_no_ref[0] - 120 and y_no_moved_px == y_no_px
+    finally:
+        mpv.mpv_terminate_destroy(ctx)
+
+    # Case 4: Same-layer \clip dialogue AND mixed flow+\clip dialogue separated
+    # by a protected top lyric keep exact collision stacking across pos/scale in LIBASS and BGRA.
+    for variant, first_text in (
+        ("both-clip", "{\\clip(0,520,1280,720)}FIRST CLIPPED LINE"),
+        ("mixed-flow-clip", "FIRST FLOW LINE"),
+    ):
+        clip_stack = tmpdir / f"clip_collision_{variant}.ass"
+        clip_stack.write_text(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n"
+            "ScaledBorderAndShadow: yes\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+            "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+            "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+            "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+            "Style: LineA,Arial,42,&H0000FFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "-1,0,0,0,100,100,0,0,1,2,0,2,20,20,24,1\n"
+            "Style: LineB,Arial,42,&H00FF00FF,&H00FF00FF,&H00000000,&H80000000,"
+            "-1,0,0,0,100,100,0,0,1,2,0,2,20,20,24,1\n"
+            "Style: Top,Arial,36,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1\n\n"
+            "[Events]\n"
+            "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+            f"Dialogue: 0,0:00:00.00,0:00:08.00,LineA,,0,0,0,,{first_text}\n"
+            "Dialogue: 0,0:00:00.00,0:00:08.00,Top,,0,0,0,,PROTECTED TOP LYRIC\n"
+            "Dialogue: 0,0:00:00.00,0:00:08.00,LineB,,0,0,0,,{\\clip(0,520,1280,720)}SECOND CLIPPED LINE\n",
+            encoding="utf-8",
+        )
+        for force_rgba in (False, True):
+            ctx = open_fixture(mpv, clip_stack, force_rgba=force_rgba)
+            try:
+                w, h, st, base = snap(mpv, ctx, 100, 1.0, False)
+                ya_b, _ = color_stats(w, h, st, base, 0, 500, w, h, is_yellow)
+                mb_b, _ = color_stats(w, h, st, base, 0, 500, w, h, is_magenta)
+                assert ya_b and mb_b and mb_b[1] < ya_b[0]
+
+                _, _, _, on = snap(mpv, ctx, 100, 1.0, True)
+                ya_on, _ = color_stats(w, h, st, on, 0, 500, w, h, is_yellow)
+                mb_on, _ = color_stats(w, h, st, on, 0, 500, w, h, is_magenta)
+                assert ya_on == ya_b and mb_on == mb_b, f"{variant} rgba={force_rgba}: {ya_on} vs {ya_b}, {mb_on} vs {mb_b}"
+
+                _, _, _, mv = snap(mpv, ctx, 80, 1.0, True)
+                ya_mv, _ = color_stats(w, h, st, mv, 0, 350, w, 620, is_yellow)
+                mb_mv, _ = color_stats(w, h, st, mv, 0, 350, w, 620, is_magenta)
+                assert ya_mv and mb_mv and mb_mv[1] < ya_mv[0], f"{variant} pos=80 rgba={force_rgba}: A={ya_mv} B={mb_mv}"
+
+                _, _, _, sc = snap(mpv, ctx, 100, 1.5, True)
+                ya_sc, _ = color_stats(w, h, st, sc, 0, 450, w, h, is_yellow)
+                mb_sc, _ = color_stats(w, h, st, sc, 0, 450, w, h, is_magenta)
+                assert ya_sc and mb_sc and mb_sc[1] < ya_sc[0], f"{variant} scale=1.5 rgba={force_rgba}: A={ya_sc} B={mb_sc}"
+            finally:
+                mpv.mpv_terminate_destroy(ctx)
+
+    # Case 5: Corner logos (adjacent to a wide centered lyric, and clipped without \pos)
+    # stay protected; inert \org and standalone \p0 move, avoid bottom, and scale;
+    # stacked high-MarginV \an8 keeps its exact collision-resolved bottom anchor at 1.5x.
+    corner_and_inert = tmpdir / "corner_inert_anchor.ass"
+    corner_and_inert.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: Lyric,Arial,44,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,2,0,2,20,20,20,1\n"
+        "Style: CornerClip,Arial,30,&H0000FF00,&H0000FF00,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,0,0,1,60,20,24,1\n"
+        "Style: OrgSub,Arial,40,&H0000FFFF,&H0000FFFF,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,2,0,2,20,20,20,1\n"
+        "Style: P0Sub,Arial,40,&H00FF00FF,&H00FF00FF,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,2,0,2,20,20,82,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Lyric,,0,0,0,,{\\an2\\pos(110,675)}LG\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,CornerClip,,0,0,0,,{\\clip(40,630,220,715)}CLIP\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,OrgSub,,0,0,0,,{\\an2\\pos(640,675)\\org(640,360)}VERY WIDE CENTERED ORG LYRIC LINE\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,P0Sub,,0,0,0,,{\\p0}STANDALONE P0 BOTTOM\n",
+        encoding="utf-8",
+    )
+    ctx = open_fixture(mpv, corner_and_inert, force_rgba=False)
+    try:
+        w, h, st, b0 = snap(mpv, ctx, 100, 1.0, False)
+        _, lg_px, lg_h = region_stats(w, h, st, b0, 0, 620, 210, h)
+        org0, org0_px = color_stats(w, h, st, b0, 220, 600, w, h, is_yellow)
+        p0_0, p0_0_px = color_stats(w, h, st, b0, 220, 540, w, h, is_magenta)
+        assert lg_px > 100 and org0_px > 100 and p0_0_px > 100
+
+        _, _, _, b_mv = snap(mpv, ctx, 80, 1.0, True)
+        _, _, lg_mv = region_stats(w, h, st, b_mv, 0, 620, 210, h)
+        org_mv, _ = color_stats(w, h, st, b_mv, 220, 420, w, 620, is_yellow)
+        p0_mv, _ = color_stats(w, h, st, b_mv, 220, 360, w, 580, is_magenta)
+        assert lg_mv == lg_h, "corner logo or clipped corner logo moved"
+        assert org_mv and org_mv[0] < org0[0] - 120
+        assert p0_mv and p0_mv[0] < p0_0[0] - 120
+
+        _, _, _, b_sc = snap(mpv, ctx, 80, 1.5, True)
+        _, _, lg_sc = region_stats(w, h, st, b_sc, 0, 620, 210, h)
+        org_sc, org_sc_px = color_stats(w, h, st, b_sc, 0, 350, w, 600, is_yellow)
+        p0_sc, p0_sc_px = color_stats(w, h, st, b_sc, 0, 300, w, 560, is_magenta)
+        assert lg_sc == lg_h, "corner logo moved or scaled"
+        assert org_sc and (org_sc[1] - org_sc[0]) > (org0[1] - org0[0]) * 1.3 and org_sc_px > org0_px * 1.5
+        assert p0_sc and (p0_sc[1] - p0_sc[0]) > (p0_0[1] - p0_0[0]) * 1.3 and p0_sc_px > p0_0_px * 1.5
+
+        check_rc(mpv.mpv_set_property_string(ctx, b"sub-avoid-bottom-px", b"110"), "avoid-org")
+        _, _, _, b_av = snap(mpv, ctx, 100, 1.0, True)
+        _, _, lg_av = region_stats(w, h, st, b_av, 0, 620, 210, h)
+        org_av, _ = color_stats(w, h, st, b_av, 220, 450, w, h, is_yellow)
+        assert lg_av == lg_h and org_av and org_av[1] <= h - 110
+        check_rc(mpv.mpv_set_property_string(ctx, b"sub-avoid-bottom-px", b"0"), "avoid-org-reset")
+    finally:
+        mpv.mpv_terminate_destroy(ctx)
+
+    # Case 6: Dual-layer 33-syllable karaoke (66 candidate events > 64) +
+    # stacked high-MarginV \an8 anchor + horizontal slide-in \move consistency.
+    large_k = tmpdir / "large_karaoke_66.ass"
+    lk_lines = [
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: K,Arial,28,&H00FFFFFF,&H00FFFFFF,&H000000FF,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,2,0,5,20,20,20,1\n"
+        "Style: Top,Arial,32,&H0000A0FF,&H0000A0FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Top,,0,0,0,,TOP NOTE\n"
+    ]
+    for idx in range(33):
+        x = 224 + idx * 26
+        lk_lines.append(f"Dialogue: 0,0:00:00.00,0:00:08.00,K,,0,0,0,,{{\\an5\\pos({x},685)\\bord4\\3c&H000000&}}A\n")
+        lk_lines.append(f"Dialogue: 1,0:00:00.00,0:00:08.00,K,,0,0,0,,{{\\an5\\pos({x},685)\\bord2\\3c&H0000FF&}}A\n")
+    large_k.write_text("".join(lk_lines), encoding="utf-8")
+
+    ctx = open_fixture(mpv, large_k, force_rgba=False)
+    try:
+        w, h, st, b0 = snap(mpv, ctx, 100, 1.0, False)
+        _, _, top_h = region_stats(w, h, st, b0, 0, 0, w, 140)
+        k0, k0_px, _ = region_stats(w, h, st, b0, 0, 620, w, h)
+        assert k0 and k0_px > 500
+
+        _, _, _, b_up = snap(mpv, ctx, 80, 1.0, True)
+        _, _, top_up = region_stats(w, h, st, b_up, 0, 0, w, 140)
+        _, leftover, _ = region_stats(w, h, st, b_up, 0, 620, w, h)
+        k_up, k_up_px, _ = region_stats(w, h, st, b_up, 0, 480, w, 620)
+        assert top_up == top_h and leftover == 0 and k_up and k_up_px >= k0_px * 0.95
+
+        _, _, _, b_sc = snap(mpv, ctx, 100, 1.35, True)
+        k_sc, k_sc_px, _ = region_stats(w, h, st, b_sc, 0, 560, w, h)
+        assert k_sc and (k_sc[3] - k_sc[1]) > (k0[3] - k0[1]) * 1.2 and k_sc_px > k0_px * 1.4
+    finally:
+        mpv.mpv_terminate_destroy(ctx)
+
+    # Stacked high-MarginV \an8 anchor preservation across font sizes and MarginV 630/610 round-trip 1x -> 1.5x -> 1x.
+    for tag, fs, mv1, mv2 in (
+        ("fs36", 36, 620, 620),
+        ("fs32", 32, 620, 620),
+        ("mv630_610", 36, 630, 610),
+    ):
+        stacked_an8 = tmpdir / f"stacked_an8_{tag}.ass"
+        stacked_an8.write_text(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n"
+            "ScaledBorderAndShadow: yes\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+            "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+            "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+            "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+            f"Style: An8A,Arial,{fs},&H0000FFFF,&H0000FFFF,&H00404040,&H80000000,"
+            f"-1,0,0,0,100,100,0,0,1,2,0,8,20,20,{mv1},1\n"
+            f"Style: An8B,Arial,{fs},&H00FF00FF,&H00FF00FF,&H00404040,&H80000000,"
+            f"-1,0,0,0,100,100,0,0,1,2,0,8,20,20,{mv2},1\n\n"
+            "[Events]\n"
+            "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:08.00,An8A,,0,0,0,,FIRST STACKED AN8 LINE\n"
+            "Dialogue: 0,0:00:00.00,0:00:08.00,An8B,,0,0,0,,SECOND STACKED AN8 LINE\n",
+            encoding="utf-8",
+        )
+        ctx = open_fixture(mpv, stacked_an8, force_rgba=False)
+        try:
+            w, h, st, b0 = snap(mpv, ctx, 100, 1.0, False)
+            a0, _, _ = region_stats(w, h, st, b0, 0, 500, w, h)
+            _, _, _, b_on = snap(mpv, ctx, 100, 1.0, True)
+            a_on, _, _ = region_stats(w, h, st, b_on, 0, 500, w, h)
+            _, _, _, b_sc = snap(mpv, ctx, 100, 1.5, True)
+            a_sc, _, _ = region_stats(w, h, st, b_sc, 0, 400, w, h)
+            _, _, _, b_bk = snap(mpv, ctx, 100, 1.0, True)
+            a_bk, _, _ = region_stats(w, h, st, b_bk, 0, 500, w, h)
+            assert a0 and a_on == a0 and a_bk == a0, f"{tag}: 1x round-trip drifted {a0} -> {a_on} -> {a_bk}"
+            assert a_sc and abs(a_sc[3] - a0[3]) <= 2, f"{tag}: stacked an8 bottom drifted: {a0} -> {a_sc}"
+            assert (a_sc[3] - a_sc[1]) > (a0[3] - a0[1]) * 1.3
+        finally:
+            mpv.mpv_terminate_destroy(ctx)
+
+    # Horizontal slide-in \move(-200,670,640,670,0,2000): consistent Y before and after center.
+    slide_move = tmpdir / "slide_move.ass"
+    slide_move.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: Slide,Arial,44,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,2,0,2,20,20,20,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Slide,,0,0,0,,{\\an2\\move(-200,670,640,670,0,2000)}SLIDING LYRIC\n",
+        encoding="utf-8",
+    )
+    for mode in ("relative", "auto"):
+        ctx = open_fixture(mpv, slide_move, force_rgba=False, sub_pos_mode=mode)
+        try:
+            mpv_cmd(mpv, ctx, "seek", "0.6", "absolute+exact")
+            for _ in range(40):
+                if mpv.mpv_wait_event(ctx, 0.05).contents.event_id == 21:
+                    break
+            w, h, st, early = snap(mpv, ctx, 80, 1.0, True)
+            e_box, _, _ = region_stats(w, h, st, early, 0, 350, w, h)
+            mpv_cmd(mpv, ctx, "seek", "1.9", "absolute+exact")
+            for _ in range(40):
+                if mpv.mpv_wait_event(ctx, 0.05).contents.event_id == 21:
+                    break
+            _, _, _, late = snap(mpv, ctx, 80, 1.0, True)
+            l_box, _, _ = region_stats(w, h, st, late, 0, 350, w, h)
+            assert e_box and l_box
+            assert abs(e_box[1] - l_box[1]) <= 2 and abs(e_box[3] - l_box[3]) <= 2, (
+                f"mode={mode}: slide-in vertical jump {e_box} -> {l_box}"
+            )
+            assert e_box[3] < 560, f"mode={mode}: slide-in not shifted up early: {e_box}"
+        finally:
+            mpv.mpv_terminate_destroy(ctx)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--libmpv", type=Path, required=True)
@@ -611,6 +1090,7 @@ def main():
         test_ass(mpv, root)
         test_ass_layer_and_marginv(mpv, root)
         test_ass_interleaved_and_many_runs(mpv, root)
+        test_ass_explicit_bottom_subtitles(mpv, root)
         test_bilingual_stack_clamp(mpv, root)
         test_pgs(mpv, root)
         test_pgs_auto_multi_bottom(mpv, root)

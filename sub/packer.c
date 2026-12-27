@@ -45,7 +45,7 @@ struct mp_sub_packer {
     struct mp_image *cached_img;
     struct sub_bitmaps cached_subs;
     bool cached_subs_valid;
-    struct sub_bitmap rgba_imgs[MP_SUB_BB_LIST_MAX];
+    struct sub_bitmap *rgba_imgs;
     struct bitmap_packer *packer;
 };
 
@@ -210,86 +210,68 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
             has_adjustable = true;
     }
 
-    struct mp_rect bb_list[MP_SUB_BB_LIST_MAX];
-    bool bb_protected[MP_SUB_BB_LIST_MAX];
-    int bb_run[MP_SUB_BB_LIST_MAX];
-    int run_start[MP_SUB_BB_LIST_MAX];
-    int run_end[MP_SUB_BB_LIST_MAX];
-    bool run_protected[MP_SUB_BB_LIST_MAX];
+    void *tmp = talloc_new(NULL);
+    struct mp_rect *bb_list = NULL;
+    bool *bb_protected = NULL;
+    int *bb_run = NULL;
+    int *run_start = NULL;
+    int *run_end = NULL;
+    bool *run_protected = NULL;
     int num_runs = 0;
     bool use_runs = false;
     int num_bb = 0;
 
     if (has_protected && has_adjustable) {
-        int count_runs = 0;
         for (int i = 0; i < res->num_parts;) {
             bool flag = res->parts[i].no_pos_adjust;
             int j = i + 1;
             while (j < res->num_parts && res->parts[j].no_pos_adjust == flag)
                 j++;
-            if (count_runs < MP_SUB_BB_LIST_MAX) {
-                run_start[count_runs] = i;
-                run_end[count_runs] = j;
-                run_protected[count_runs] = flag;
-            }
-            count_runs++;
+            MP_TARRAY_APPEND(tmp, run_start, num_runs, i);
+            MP_TARRAY_GROW(tmp, run_end, num_runs - 1);
+            MP_TARRAY_GROW(tmp, run_protected, num_runs - 1);
+            run_end[num_runs - 1] = j;
+            run_protected[num_runs - 1] = flag;
             i = j;
         }
 
-        if (count_runs <= MP_SUB_BB_LIST_MAX) {
-            // Preserve exact contiguous z-order runs so protected and
-            // adjustable bitmaps never merge and never invert ASS layers.
-            num_runs = count_runs;
-            use_runs = true;
-            for (int r = 0; r < num_runs; r++) {
-                struct sub_bitmaps sub_res = *res;
-                sub_res.parts = res->parts + run_start[r];
-                sub_res.num_parts = run_end[r] - run_start[r];
-                int remaining_runs = num_runs - r;
-                int remaining_slots = MP_SUB_BB_LIST_MAX - num_bb;
-                int max_pass = MPMAX(1, remaining_slots / remaining_runs);
-                int count = mp_get_sub_bb_list(&sub_res, bb_list + num_bb, max_pass);
-                for (int k = 0; k < count; k++) {
-                    bb_protected[num_bb + k] = run_protected[r];
-                    bb_run[num_bb + k] = r;
-                }
-                num_bb += count;
+        // Always emit contiguous z-order runs without reordering, even when
+        // there are more than MP_SUB_BB_LIST_MAX alternating runs.
+        use_runs = true;
+        int bb_cap = MPMAX(MP_SUB_BB_LIST_MAX, num_runs);
+        bb_list = talloc_array(tmp, struct mp_rect, bb_cap);
+        bb_protected = talloc_array(tmp, bool, bb_cap);
+        bb_run = talloc_array(tmp, int, bb_cap);
+
+        for (int r = 0; r < num_runs; r++) {
+            struct sub_bitmaps sub_res = *res;
+            sub_res.parts = res->parts + run_start[r];
+            sub_res.num_parts = run_end[r] - run_start[r];
+            int remaining_runs = num_runs - r;
+            int remaining_slots = bb_cap - num_bb;
+            int max_pass = num_runs <= MP_SUB_BB_LIST_MAX
+                ? MPMAX(1, remaining_slots / remaining_runs)
+                : 1;
+            int count = mp_get_sub_bb_list(&sub_res, bb_list + num_bb, max_pass);
+            for (int k = 0; k < count; k++) {
+                bb_protected[num_bb + k] = run_protected[r];
+                bb_run[num_bb + k] = r;
             }
-        } else {
-            struct sub_bitmap *subset =
-                talloc_array(NULL, struct sub_bitmap, res->num_parts);
-            for (int pass = 0; pass < 2; pass++) {
-                bool want_protected = (pass == 0);
-                int n_sub = 0;
-                for (int i = 0; i < res->num_parts; i++) {
-                    if (res->parts[i].no_pos_adjust == want_protected)
-                        subset[n_sub++] = res->parts[i];
-                }
-                if (n_sub == 0)
-                    continue;
-                struct sub_bitmaps sub_res = *res;
-                sub_res.parts = subset;
-                sub_res.num_parts = n_sub;
-                int max_pass = pass == 0 ? MP_SUB_BB_LIST_MAX / 2
-                                         : MP_SUB_BB_LIST_MAX - num_bb;
-                if (max_pass <= 0)
-                    continue;
-                int count = mp_get_sub_bb_list(&sub_res, bb_list + num_bb, max_pass);
-                for (int k = 0; k < count; k++) {
-                    bb_protected[num_bb + k] = want_protected;
-                    bb_run[num_bb + k] = -1;
-                }
-                num_bb += count;
-            }
-            talloc_free(subset);
+            num_bb += count;
         }
     } else {
+        bb_list = talloc_array(tmp, struct mp_rect, MP_SUB_BB_LIST_MAX);
+        bb_protected = talloc_array(tmp, bool, MP_SUB_BB_LIST_MAX);
+        bb_run = talloc_array(tmp, int, MP_SUB_BB_LIST_MAX);
         num_bb = mp_get_sub_bb_list(res, bb_list, MP_SUB_BB_LIST_MAX);
         for (int k = 0; k < num_bb; k++) {
             bb_protected[k] = has_protected;
             bb_run[k] = -1;
         }
     }
+
+    if (num_bb > 0)
+        MP_TARRAY_GROW(p, p->rgba_imgs, num_bb - 1);
 
     struct sub_bitmaps imgs = {
         .change_id = res->change_id,
@@ -307,8 +289,10 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
         };
     }
 
-    if (!pack(p, &imgs, IMGFMT_BGRA))
+    if (!pack(p, &imgs, IMGFMT_BGRA)) {
+        talloc_free(tmp);
         return false;
+    }
 
     int padding = p->packer->padding;
     uint8_t *base = imgs.packed->planes[0];
@@ -330,9 +314,6 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
         int i_end = use_runs ? run_end[bb_run[n]] : res->num_parts;
         for (int i = i_start; i < i_end; i++) {
             struct sub_bitmap *s = &res->parts[i];
-            if (!use_runs && has_protected && has_adjustable &&
-                s->no_pos_adjust != b->no_pos_adjust)
-                continue;
 
             // Assume mp_get_sub_bb_list() never splits sub bitmaps
             // So we don't clip/adjust the size of the sub bitmap
@@ -348,6 +329,7 @@ static bool pack_rgba(struct mp_sub_packer *p, struct sub_bitmaps *res)
         fill_padding_4(b->bitmap, b->w, b->h, b->stride, padding);
     }
 
+    talloc_free(tmp);
     *res = imgs;
     return true;
 }

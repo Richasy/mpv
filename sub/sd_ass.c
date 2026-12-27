@@ -1506,6 +1506,58 @@ static ASS_Image *clone_ass_image_list(void *talloc_ctx, const ASS_Image *src)
     return head;
 }
 
+// Rewrite an ASS event's text so libass computes identical glyph metrics and
+// reserves the exact same collision box, while suppressing every visible pixel
+// (alpha = 0xFF on all channels, immune to inline \alpha/\1a-\4a/\r overrides).
+static char *make_ghost_event_text(void *talloc_ctx, const char *text)
+{
+    static const char hide_tags[] = "\\alpha&HFF&\\1a&HFF&\\2a&HFF&\\3a&HFF&\\4a&HFF&";
+    if (!text || !text[0])
+        return talloc_strdup(talloc_ctx, "");
+
+    bstr out = {0};
+    bstr_xappend(talloc_ctx, &out, bstr0("{"));
+    bstr_xappend(talloc_ctx, &out, bstr0(hide_tags));
+    bstr_xappend(talloc_ctx, &out, bstr0("}"));
+
+    const char *p = text;
+    while (*p) {
+        if (*p != '{') {
+            const char *start = p;
+            while (*p && *p != '{')
+                p++;
+            bstr_xappend(talloc_ctx, &out, (bstr){(char *)start, p - start});
+            continue;
+        }
+        bstr_xappend(talloc_ctx, &out, bstr0("{"));
+        p++;
+        while (*p && *p != '}') {
+            if (*p == '\\') {
+                const char *tag = p + 1;
+                bool is_alpha_tag =
+                    (strncmp(tag, "alpha", 5) == 0) ||
+                    ((tag[0] >= '1' && tag[0] <= '4') && tag[1] == 'a');
+                if (is_alpha_tag) {
+                    p = tag;
+                    while (*p && *p != '\\' && *p != '}' && *p != ')')
+                        p++;
+                    continue;
+                }
+            }
+            const char *ch = p++;
+            bstr_xappend(talloc_ctx, &out, (bstr){(char *)ch, 1});
+        }
+        bstr_xappend(talloc_ctx, &out, bstr0(hide_tags));
+        if (*p == '}') {
+            bstr_xappend(talloc_ctx, &out, bstr0("}"));
+            p++;
+        } else {
+            bstr_xappend(talloc_ctx, &out, bstr0("}"));
+        }
+    }
+    return out.start ? (char *)out.start : talloc_strdup(talloc_ctx, "");
+}
+
 static void render_ass_bottom_only(struct sd *sd, ASS_Renderer *renderer,
                                    ASS_Renderer *unscaled, ASS_Track *track,
                                    long long ts, bool converted, bool no_ass,
@@ -1552,77 +1604,80 @@ static void render_ass_bottom_only(struct sd *sd, ASS_Renderer *renderer,
         active[pos++] = inspect_ass_event_layout(track, event, rtext, n);
     }
 
-    // Sort active events in ASS compositing order: (Layer, ReadOrder, index).
+    // Sort active events in exact ASS compositing order: (Layer, ReadOrder, index).
     qsort(active, n_active, sizeof(*active), cmp_layout_by_layer_readorder);
 
+    int *saved_margin_v = talloc_array(tmp, int, n_active);
+    int *saved_read_order = talloc_array(tmp, int, n_active);
+    long long *saved_duration = talloc_array(tmp, long long, n_active);
+    bool *event_is_bottom = talloc_array(tmp, bool, n_active);
     int *event_run = talloc_array(tmp, int, n_active);
     bool *run_is_bottom = talloc_array(tmp, bool, n_active);
+    int *effective_margin_v = talloc_array(tmp, int, n_active);
+    int *effective_read_order = talloc_array(tmp, int, n_active);
+    char **ghost_texts = talloc_zero_array(tmp, char *, n_active);
+
     int num_runs = 0;
+    for (int i = 0; i < n_active; i++) {
+        ASS_Event *event = &track->events[active[i].index];
+        saved_margin_v[i] = event->MarginV;
+        saved_read_order[i] = event->ReadOrder;
+        saved_duration[i] = event->Duration;
 
-    // Partition events into z-order runs while keeping all bottom dialogue
-    // events on the same ASS Layer in one run so libass collision avoidance
-    // stays intact across multi-line bottom dialogue.
-    for (int start = 0; start < n_active;) {
-        int end = start + 1;
-        while (end < n_active && active[end].layer == active[start].layer)
-            end++;
+        bool is_bottom = is_ass_bottom_dialogue(track, &active[i]);
+        event_is_bottom[i] = is_bottom;
+        if (num_runs == 0 || run_is_bottom[num_runs - 1] != is_bottom) {
+            run_is_bottom[num_runs] = is_bottom;
+            num_runs++;
+        }
+        event_run[i] = num_runs - 1;
 
-        int first_bottom = -1;
-        bool has_protected = false;
-        for (int i = start; i < end; i++) {
-            if (is_ass_bottom_dialogue(track, &active[i])) {
-                if (first_bottom < 0)
-                    first_bottom = i;
-            } else {
-                has_protected = true;
+        effective_margin_v[i] = saved_margin_v[i];
+        effective_read_order[i] = saved_read_order[i];
+        if (!is_bottom) {
+            if (converted && ctx->converted_unscaled_margin_v > 0 &&
+                saved_margin_v[i] == 0)
+            {
+                effective_margin_v[i] = ctx->converted_unscaled_margin_v;
+            }
+        } else if (ctx->ass_preserve_layout && !active[i].is_explicit &&
+                   active[i].valign == VALIGN_SUB && active[i].orig_margin_v > 0)
+        {
+            effective_margin_v[i] = scale_ass_margin_v(
+                active[i].orig_margin_v, track->PlayResY, ctx->ass_font_scale);
+        }
+    }
+
+    // Stabilize collision stacking order across all active bottom events once
+    // so split same-layer bottom runs agree on vertical stacking placement.
+    if (ctx->ass_preserve_layout) {
+        struct ass_event_layout *bottom_all =
+            talloc_array(tmp, struct ass_event_layout, n_active);
+        int *bottom_pos = talloc_array(tmp, int, n_active);
+        int n_bottom = 0;
+        for (int i = 0; i < n_active; i++) {
+            if (event_is_bottom[i]) {
+                bottom_pos[n_bottom] = i;
+                bottom_all[n_bottom] = active[i];
+                bottom_all[n_bottom].hidden = false;
+                bottom_all[n_bottom].render_read_order = effective_read_order[i];
+                n_bottom++;
             }
         }
-
-        if (first_bottom < 0) {
-            int r = (num_runs > 0 && !run_is_bottom[num_runs - 1])
-                ? num_runs - 1 : num_runs++;
-            run_is_bottom[r] = false;
-            for (int i = start; i < end; i++)
-                event_run[i] = r;
-        } else if (!has_protected) {
-            int r = (num_runs > 0 && run_is_bottom[num_runs - 1])
-                ? num_runs - 1 : num_runs++;
-            run_is_bottom[r] = true;
-            for (int i = start; i < end; i++)
-                event_run[i] = r;
-        } else {
-            bool has_p_before = first_bottom > start;
-            if (has_p_before) {
-                int r = (num_runs > 0 && !run_is_bottom[num_runs - 1])
-                    ? num_runs - 1 : num_runs++;
-                run_is_bottom[r] = false;
-                for (int i = start; i < first_bottom; i++)
-                    event_run[i] = r;
-            }
-
-            int r_bottom = (num_runs > 0 && run_is_bottom[num_runs - 1])
-                ? num_runs - 1 : num_runs++;
-            run_is_bottom[r_bottom] = true;
-
-            bool has_p_after = false;
-            for (int i = first_bottom; i < end; i++) {
-                if (is_ass_bottom_dialogue(track, &active[i])) {
-                    event_run[i] = r_bottom;
-                } else {
-                    has_p_after = true;
-                }
-            }
-
-            if (has_p_after) {
-                int r_after = num_runs++;
-                run_is_bottom[r_after] = false;
-                for (int i = first_bottom; i < end; i++) {
-                    if (!is_ass_bottom_dialogue(track, &active[i]))
-                        event_run[i] = r_after;
+        if (n_bottom >= 2 &&
+            stabilize_layer_collision_order(tmp, bottom_all, n_bottom))
+        {
+            for (int k = 0; k < n_bottom; k++) {
+                // Map stabilized ReadOrder back to active[idx] by event index.
+                for (int m = 0; m < n_bottom; m++) {
+                    if (active[bottom_pos[m]].index == bottom_all[k].index) {
+                        effective_read_order[bottom_pos[m]] =
+                            bottom_all[k].render_read_order;
+                        break;
+                    }
                 }
             }
         }
-        start = end;
     }
 
     int n_bottom_runs = 0, n_other_runs = 0;
@@ -1634,24 +1689,12 @@ static void render_ass_bottom_only(struct sd *sd, ASS_Renderer *renderer,
     }
     bool multi_pass = (n_bottom_runs > 1 || n_other_runs > 1);
 
-    int *saved_margin_v = talloc_array(tmp, int, n_active);
-    int *saved_read_order = talloc_array(tmp, int, n_active);
-    long long *saved_duration = talloc_array(tmp, long long, n_active);
-    for (int i = 0; i < n_active; i++) {
-        ASS_Event *event = &track->events[active[i].index];
-        saved_margin_v[i] = event->MarginV;
-        saved_read_order[i] = event->ReadOrder;
-        saved_duration[i] = event->Duration;
-    }
-
 #if LIBASS_VERSION >= 0x01703010
     ass_configure_prune(track, -1);
 #endif
 
     ASS_Image **lists = talloc_zero_array(tmp, ASS_Image *, num_runs);
     bool *no_pos = talloc_zero_array(tmp, bool, num_runs);
-    struct ass_event_layout *run_items =
-        talloc_array(tmp, struct ass_event_layout, n_active);
     bool any_changed = false;
     uint64_t run_sig = 0xcbf29ce484222325ULL;
 
@@ -1664,45 +1707,43 @@ static void render_ass_bottom_only(struct sd *sd, ASS_Renderer *renderer,
             continue;
         }
 
-        int n_run = 0;
+        // Earlier same-layer same-kind colliding events remain active as
+        // invisible ghost blockers so later split runs reserve their exact
+        // libass collision boxes without double-drawing or reordering layers.
         for (int i = 0; i < n_active; i++) {
             ASS_Event *event = &track->events[active[i].index];
-            if (event_run[i] != r) {
-                event->Duration = 0;
+            if (event_run[i] == r) {
+                event->Text = active[i].render_text;
+                event->MarginV = effective_margin_v[i];
+                event->ReadOrder = effective_read_order[i];
+                event->Duration = saved_duration[i];
                 continue;
             }
-            struct ass_event_layout item = active[i];
-            item.hidden = false;
-            item.render_margin_v = saved_margin_v[i];
-            item.render_read_order = saved_read_order[i];
-            if (!is_bottom) {
-                if (converted && ctx->converted_unscaled_margin_v > 0 &&
-                    saved_margin_v[i] == 0)
-                {
-                    item.render_margin_v = ctx->converted_unscaled_margin_v;
-                }
-            } else if (ctx->ass_preserve_layout && !item.is_explicit &&
-                       item.valign == VALIGN_SUB && item.orig_margin_v > 0)
+
+            bool is_ghost = false;
+            if (event_run[i] < r && event_is_bottom[i] == is_bottom &&
+                active[i].detect_collisions)
             {
-                item.render_margin_v = scale_ass_margin_v(
-                    item.orig_margin_v, track->PlayResY, ctx->ass_font_scale);
+                for (int j = 0; j < n_active; j++) {
+                    if (event_run[j] == r && active[j].detect_collisions &&
+                        active[j].layer == active[i].layer)
+                    {
+                        is_ghost = true;
+                        break;
+                    }
+                }
             }
-            run_items[n_run++] = item;
-        }
 
-        if (is_bottom && ctx->ass_preserve_layout && n_run >= 2)
-            stabilize_layer_collision_order(tmp, run_items, n_run);
-
-        for (int k = 0; k < n_run; k++) {
-            ASS_Event *event = &track->events[run_items[k].index];
-            event->Text = run_items[k].render_text;
-            event->MarginV = run_items[k].render_margin_v;
-            event->ReadOrder = run_items[k].render_read_order;
-            event->Duration = saved_duration[0]; // overwritten below
-        }
-        for (int i = 0; i < n_active; i++) {
-            if (event_run[i] == r)
-                track->events[active[i].index].Duration = saved_duration[i];
+            if (is_ghost) {
+                if (!ghost_texts[i])
+                    ghost_texts[i] = make_ghost_event_text(tmp, active[i].render_text);
+                event->Text = ghost_texts[i];
+                event->MarginV = effective_margin_v[i];
+                event->ReadOrder = effective_read_order[i];
+                event->Duration = saved_duration[i];
+            } else {
+                event->Duration = 0;
+            }
         }
 
         int run_changed = 0;

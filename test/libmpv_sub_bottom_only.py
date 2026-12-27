@@ -529,6 +529,78 @@ def test_pgs_auto_multi_bottom(mpv, tmpdir: Path):
         mpv.mpv_terminate_destroy(ctx)
 
 
+def test_ass_interleaved_and_many_runs(mpv, tmpdir: Path):
+    # Case A: Same-layer B1 -> P (green) -> B2 (white opaque box covering P).
+    # B2 must stack above B1 AND still render on top of P (zero green exposed).
+    same_layer = tmpdir / "same_layer_bpb.ass"
+    same_layer.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: WhiteBox,Arial,48,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H00000000,"
+        "-1,0,0,0,100,100,0,0,3,10,0,2,20,20,20,1\n"
+        "Style: GreenSign,Arial,40,&H0000FF00,&H0000FF00,&H0000FF00,&H00000000,"
+        "-1,0,0,0,100,100,0,0,3,6,0,2,20,20,20,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,WhiteBox,,0,0,0,,FIRST LINE\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,GreenSign,,0,0,0,,{\\pos(640,625)}G\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,WhiteBox,,0,0,0,,WWWWWWWWWWWWWWWW\n",
+        encoding="utf-8",
+    )
+    is_green = lambda r, g, b: g > 180 and r < 60 and b < 60
+    for force_rgba in (False, True):
+        ctx = open_fixture(mpv, same_layer, force_rgba=force_rgba)
+        try:
+            w, h, st, base = snap(mpv, ctx, 100, 1.0, False)
+            _, g_base = color_stats(w, h, st, base, 0, 500, w, h, is_green)
+            _, _, _, on = snap(mpv, ctx, 100, 1.0, True)
+            _, g_on = color_stats(w, h, st, on, 0, 500, w, h, is_green)
+            assert g_base == 0 and g_on == 0, f"same-layer B->P->B rgba={force_rgba}: base={g_base} on={g_on}"
+        finally:
+            mpv.mpv_terminate_destroy(ctx)
+
+    # Case B: 16 alternating layers (exceeds MP_SUB_BB_LIST_MAX=15) ending with
+    # top protected green sign over bottom white box; BGRA must keep exact order.
+    many_runs = tmpdir / "sixteen_runs.ass"
+    lines = [
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: WhiteBox,Arial,54,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H00000000,"
+        "-1,0,0,0,100,100,0,0,3,8,0,2,20,20,24,1\n"
+        "Style: GreenSign,Arial,44,&H0000FF00,&H0000FF00,&H0000FF00,&H00000000,"
+        "-1,0,0,0,100,100,0,0,3,6,0,2,20,20,24,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+    ]
+    for layer in range(16):
+        if layer % 2 == 0:
+            lines.append(f"Dialogue: {layer},0:00:00.00,0:00:08.00,WhiteBox,,0,0,0,,WWWWWWWW\n")
+        elif layer < 15:
+            lines.append(f"Dialogue: {layer},0:00:00.00,0:00:08.00,GreenSign,,0,0,0,,{{\\pos({100 + layer * 30},100)}}S\n")
+        else:
+            lines.append("Dialogue: 15,0:00:00.00,0:00:08.00,GreenSign,,0,0,0,,{\\pos(640,680)}TOP\n")
+    many_runs.write_text("".join(lines), encoding="utf-8")
+
+    for force_rgba in (False, True):
+        ctx = open_fixture(mpv, many_runs, force_rgba=force_rgba)
+        try:
+            w, h, st, base = snap(mpv, ctx, 100, 1.0, False)
+            _, g_base = color_stats(w, h, st, base, 0, 560, w, h, is_green)
+            _, _, _, on = snap(mpv, ctx, 100, 1.0, True)
+            _, g_on = color_stats(w, h, st, on, 0, 560, w, h, is_green)
+            assert g_base > 500 and g_on == g_base, f"16-run rgba={force_rgba}: base={g_base} on={g_on}"
+        finally:
+            mpv.mpv_terminate_destroy(ctx)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--libmpv", type=Path, required=True)
@@ -538,6 +610,7 @@ def main():
         root = Path(tmp)
         test_ass(mpv, root)
         test_ass_layer_and_marginv(mpv, root)
+        test_ass_interleaved_and_many_runs(mpv, root)
         test_bilingual_stack_clamp(mpv, root)
         test_pgs(mpv, root)
         test_pgs_auto_multi_bottom(mpv, root)

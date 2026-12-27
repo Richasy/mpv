@@ -152,37 +152,60 @@ def region_stats(w, h, stride, data, x0, y0, x1, y1):
     return (min_x, min_y, max_x, max_y), count, hasher.hexdigest()
 
 
-def open_fixture(mpv, sub_file: Path, force_rgba: bool):
+def open_fixture(mpv, sub_file: Path, force_rgba: bool, sub_pos_mode: str = "relative", extra_opts=None):
     ctx = mpv.mpv_create()
     assert ctx
-    for key, val in [
-        ("config", "no"),
-        ("terminal", "no"),
-        ("vo", "null"),
-        ("ao", "null"),
-        ("hwdec", "no"),
-        ("screenshot-sw", "yes"),
-        ("sws-allow-zimg", "no"),
-        ("force-rgba-osd-rendering", "yes" if force_rgba else "no"),
-        ("pause", "yes"),
-        ("keep-open", "yes"),
-        ("idle", "yes"),
-        ("osd-level", "0"),
-        ("sub-auto", "no"),
-        ("sub-pos-mode", "relative"),
-        ("sub-ass-override", "scale"),
-    ]:
-        check_rc(mpv.mpv_set_option_string(ctx, key.encode(), val.encode()), f"opt {key}")
-    check_rc(mpv.mpv_initialize(ctx), "initialize")
-    mpv_cmd(mpv, ctx, "loadfile", "av://lavfi:color=c=black:s=1280x720:r=10:d=5,format=yuv444p", "replace")
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        if mpv.mpv_wait_event(ctx, 0.2).contents.event_id == 8:
-            break
-    mpv_cmd(mpv, ctx, "sub-add", str(sub_file), "select")
-    mpv_cmd(mpv, ctx, "frame-step")
-    time.sleep(0.05)
-    return ctx
+    try:
+        opts = [
+            ("config", "no"),
+            ("terminal", "no"),
+            ("vo", "null"),
+            ("ao", "null"),
+            ("hwdec", "no"),
+            ("screenshot-sw", "yes"),
+            ("sws-allow-zimg", "no"),
+            ("force-rgba-osd-rendering", "yes" if force_rgba else "no"),
+            ("pause", "yes"),
+            ("keep-open", "yes"),
+            ("idle", "yes"),
+            ("osd-level", "0"),
+            ("sub-auto", "no"),
+            ("sub-pos-mode", sub_pos_mode),
+            ("secondary-sub-pos-mode", sub_pos_mode),
+            ("sub-ass-override", "scale"),
+        ]
+        if extra_opts:
+            opts.extend(extra_opts)
+        for key, val in opts:
+            check_rc(mpv.mpv_set_option_string(ctx, key.encode(), val.encode()), f"opt {key}")
+        check_rc(mpv.mpv_initialize(ctx), "initialize")
+        mpv_cmd(mpv, ctx, "loadfile", "av://lavfi:color=c=black:s=1280x720:r=10:d=5,format=yuv444p", "replace")
+        loaded = False
+        restarted = False
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            ev_id = mpv.mpv_wait_event(ctx, 0.2).contents.event_id
+            if ev_id == 8:  # MPV_EVENT_FILE_LOADED
+                loaded = True
+            elif ev_id == 21 and loaded:  # MPV_EVENT_PLAYBACK_RESTART
+                restarted = True
+                break
+        if not (loaded and restarted):
+            raise RuntimeError(f"fixture load timed out (loaded={loaded}, restarted={restarted})")
+        mpv_cmd(mpv, ctx, "sub-add", str(sub_file), "select")
+        mpv_cmd(mpv, ctx, "frame-step")
+        step_deadline = time.monotonic() + 5
+        while time.monotonic() < step_deadline:
+            raw_pos = get_prop_str(mpv, ctx, "time-pos")
+            if raw_pos and float(raw_pos) > 0.0:
+                break
+            mpv.mpv_wait_event(ctx, 0.05)
+        else:
+            raise RuntimeError("fixture frame-step did not advance time-pos")
+        return ctx
+    except Exception:
+        mpv.mpv_terminate_destroy(ctx)
+        raise
 
 
 def snap(mpv, ctx, pos: float, scale: float, bottom_only: bool):
@@ -322,6 +345,190 @@ def test_pgs(mpv, tmpdir: Path):
         mpv.mpv_terminate_destroy(ctx)
 
 
+def color_stats(w, h, stride, data, x0, y0, x1, y1, pred):
+    min_y, max_y = h, -1
+    count = 0
+    for y in range(max(0, y0), min(h, y1)):
+        row_start = y * stride
+        for x in range(max(0, x0), min(w, x1)):
+            off = row_start + x * 4
+            b, g, r = data[off], data[off + 1], data[off + 2]
+            if pred(r, g, b):
+                count += 1
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    if count == 0:
+        return None, 0
+    return (min_y, max_y), count
+
+
+def test_ass_layer_and_marginv(mpv, tmpdir: Path):
+    ass_file = tmpdir / "layer_marginv.ass"
+    ass_file.write_text(
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1280\n"
+        "PlayResY: 720\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: Default,Arial,60,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H00000000,"
+        "-1,0,0,0,100,100,0,0,3,8,0,2,20,20,24,1\n"
+        "Style: GreenSign,Arial,54,&H0000FF00,&H0000FF00,&H0000FF00,&H00000000,"
+        "-1,0,0,0,100,100,0,0,3,6,0,2,20,20,24,1\n"
+        "Style: HighMargin,Arial,36,&H00FF8000,&H00FF8000,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,20,20,600,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Default,,0,0,0,,WWWWWWWWWWWW\n"
+        "Dialogue: 3,0:00:00.00,0:00:08.00,GreenSign,,0,0,0,,{\\pos(640,680)}SIGN\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,HighMargin,,0,0,0,,UPPER VIA MARGINV\n",
+        encoding="utf-8",
+    )
+
+    is_green = lambda r, g, b: g > 180 and r < 60 and b < 60
+    for force_rgba in (False, True):
+        ctx = open_fixture(mpv, ass_file, force_rgba=force_rgba)
+        try:
+            w, h, st, base = snap(mpv, ctx, 100, 1.0, False)
+            _, green_base = color_stats(w, h, st, base, 0, 560, w, h, is_green)
+            hi_b, hi_px, hi_h = region_stats(w, h, st, base, 0, 0, w, 200)
+            assert green_base > 500 and hi_px > 50
+
+            # Enabling sub-adjust-bottom-only at unchanged scale/pos must preserve Layer 3 sign over Layer 0 dialogue.
+            _, _, _, on_same = snap(mpv, ctx, 100, 1.0, True)
+            _, green_on = color_stats(w, h, st, on_same, 0, 560, w, h, is_green)
+            assert green_on == green_base, f"rgba={force_rgba}: green {green_on} != {green_base}"
+
+            # High-MarginV (\an2, MarginV=600 on 720p) stays pixel-identical under scale=1.4, pos=88.
+            _, _, _, adj = snap(mpv, ctx, 88, 1.4, True)
+            _, _, hi_adj = region_stats(w, h, st, adj, 0, 0, w, 200)
+            assert hi_adj == hi_h, f"rgba={force_rgba}: MarginV=600 upper text moved/scaled"
+        finally:
+            mpv.mpv_terminate_destroy(ctx)
+
+
+def test_bilingual_stack_clamp(mpv, tmpdir: Path):
+    pri_file = tmpdir / "pri_stack.ass"
+    sec_file = tmpdir / "sec_stack.ass"
+    pri_file.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: Default,Arial,36,&H0000FFFF,&H0000FFFF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,20,20,20,1\n"
+        "Style: TopSign,Arial,30,&H00FF00FF,&H00FF00FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,8,20,20,16,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Default,,0,0,0,,PRIMARY BOTTOM LINE\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,TopSign,,0,0,0,,PROTECTED TOP SIGN\n",
+        encoding="utf-8",
+    )
+    sec_file.write_text(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: Default,Arial,36,&H00FFFF00,&H00FFFF00,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,20,20,20,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Default,,0,0,0,,SECONDARY LINE ABOVE\n",
+        encoding="utf-8",
+    )
+    ctx = open_fixture(
+        mpv,
+        pri_file,
+        force_rgba=False,
+        extra_opts=[
+            ("sub-stack-layout", "bottom"),
+            ("sub-stack-order", "secondary-top"),
+            ("sub-stack-gap", "12"),
+            ("secondary-sub-ass-override", "scale"),
+        ],
+    )
+    try:
+        mpv_cmd(mpv, ctx, "sub-add", str(sec_file), "auto")
+        check_rc(mpv.mpv_set_property_string(ctx, b"secondary-sid", b"2"), "secondary-sid")
+        check_rc(mpv.mpv_set_property_string(ctx, b"secondary-sub-pos", b"100"), "sec-pos 100")
+        w, h, st, base = snap(mpv, ctx, 100, 1.0, True)
+        _, _, top_h = region_stats(w, h, st, base, 0, 0, w, 140)
+
+        check_rc(mpv.mpv_set_property_string(ctx, b"secondary-sub-pos", b"110"), "sec-pos 110")
+        _, _, _, down = snap(mpv, ctx, 110, 1.0, True)
+        _, _, top_dn = region_stats(w, h, st, down, 0, 0, w, 140)
+        assert top_dn == top_h
+
+        # Primary is yellow (R>180, G>180, B<60); secondary is cyan (R<60, G>180, B>180).
+        pri_y, pri_px = color_stats(w, h, st, down, 0, 400, w, h, lambda r, g, b: r > 180 and g > 180 and b < 60)
+        sec_y, sec_px = color_stats(w, h, st, down, 0, 400, w, h, lambda r, g, b: r < 60 and g > 180 and b > 180)
+        assert pri_px > 50 and sec_px > 50
+        assert sec_y[1] < pri_y[0] - 6, f"stacked subs overlapped: sec={sec_y}, pri={pri_y}"
+        assert pri_y[1] <= h - 1
+    finally:
+        mpv.mpv_terminate_destroy(ctx)
+
+
+def test_pgs_auto_multi_bottom(mpv, tmpdir: Path):
+    def pgs_seg(seg_type, payload, pts_90k):
+        return b"PG" + struct.pack(">IIBH", pts_90k, 0, seg_type, len(payload)) + payload
+
+    def rle_rect(width, height, color_idx):
+        row = bytes([0x00, 0xC0 | ((width >> 8) & 0x3F), width & 0xFF, color_idx, 0x00, 0x00])
+        return row * height
+
+    sup_file = tmpdir / "multi_bottom.sup"
+    pcs = struct.pack(">HHBHBBBB", 1280, 720, 0x10, 0, 0x80, 0, 0, 2)
+    pcs += struct.pack(">HBBHH", 0, 0, 0, 340, 560)
+    pcs += struct.pack(">HBBHH", 1, 1, 0, 290, 640)
+    wds = struct.pack(">B", 2)
+    wds += struct.pack(">BHHHH", 0, 340, 560, 600, 40)
+    wds += struct.pack(">BHHHH", 1, 290, 640, 700, 50)
+    pds = struct.pack(">BB", 0, 0)
+    pds += struct.pack(">BBBBB", 1, 160, 220, 60, 255)
+    pds += struct.pack(">BBBBB", 2, 160, 60, 220, 255)
+    rle0 = rle_rect(600, 40, 1)
+    ods0 = struct.pack(">HBB", 0, 0, 0xC0) + struct.pack(">I", len(rle0) + 4)[1:] + struct.pack(">HH", 600, 40) + rle0
+    rle1 = rle_rect(700, 50, 2)
+    ods1 = struct.pack(">HBB", 1, 0, 0xC0) + struct.pack(">I", len(rle1) + 4)[1:] + struct.pack(">HH", 700, 50) + rle1
+    pcs_clear = struct.pack(">HHBHBBBB", 1280, 720, 0x10, 1, 0x00, 0, 0, 0)
+    with sup_file.open("wb") as stream:
+        for seg in [
+            pgs_seg(0x16, pcs, 0),
+            pgs_seg(0x17, wds, 0),
+            pgs_seg(0x14, pds, 0),
+            pgs_seg(0x15, ods0, 0),
+            pgs_seg(0x15, ods1, 0),
+            pgs_seg(0x80, b"", 0),
+            pgs_seg(0x16, pcs_clear, 90000 * 9),
+            pgs_seg(0x80, b"", 90000 * 9),
+        ]:
+            stream.write(seg)
+
+    ctx = open_fixture(mpv, sup_file, force_rgba=False, sub_pos_mode="auto")
+    try:
+        # At auto sub-pos=120, both bottom objects clamp together (+30px) without collapsing.
+        w, h, st, dn = snap(mpv, ctx, 120, 1.0, True)
+        obj1_y, obj1_px = color_stats(w, h, st, dn, 0, 400, w, h, lambda r, g, b: r > 180 and b < 80)
+        obj2_y, obj2_px = color_stats(w, h, st, dn, 0, 400, w, h, lambda r, g, b: b > 180 and r < 80)
+        assert obj1_px == 24000 and obj2_px == 35000
+        assert obj1_y == (590, 629), f"obj1_y={obj1_y}"
+        assert obj2_y == (670, 719), f"obj2_y={obj2_y}"
+    finally:
+        mpv.mpv_terminate_destroy(ctx)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--libmpv", type=Path, required=True)
@@ -330,7 +537,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mpv-bottom-only-") as tmp:
         root = Path(tmp)
         test_ass(mpv, root)
+        test_ass_layer_and_marginv(mpv, root)
+        test_bilingual_stack_clamp(mpv, root)
         test_pgs(mpv, root)
+        test_pgs_auto_multi_bottom(mpv, root)
     print("SUB_BOTTOM_ONLY_E2E_OK")
 
 

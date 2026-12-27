@@ -564,10 +564,65 @@ static void apply_sub_stack_layout(struct osd_state *osd,
     }
 }
 
+static int clamp_shift_y(int top, int bottom, int offset, int res_h)
+{
+    int clamped = offset;
+    if (res_h > 0) {
+        if (clamped < 0 && top + clamped < 0)
+            clamped = top > 0 ? -top : 0;
+        else if (clamped > 0 && bottom + clamped > res_h)
+            clamped = bottom < res_h ? res_h - bottom : 0;
+    }
+    return clamped;
+}
+
 static void apply_sub_position(struct mp_subtitle_shared_opts *opts,
                                struct sub_bitmap_list *list,
                                struct mp_osd_res res)
 {
+    // When primary and secondary are stacked together (bottom/top) and share
+    // the same relative offset under sub-adjust-bottom-only, clamp the
+    // combined adjustable stack once so primary clamping cannot collapse the
+    // gap between the two tracks.
+    if (opts->sub_adjust_bottom_only &&
+        (opts->sub_stack_layout == SUB_STACK_BOTTOM ||
+         opts->sub_stack_layout == SUB_STACK_TOP) &&
+        opts->sub_pos_mode[0] == SUB_POSITION_RELATIVE &&
+        opts->sub_pos_mode[1] == SUB_POSITION_RELATIVE)
+    {
+        struct sub_bitmaps *primary = NULL, *secondary = NULL;
+        for (int n = 0; n < list->num_items; n++) {
+            struct sub_bitmaps *imgs = list->items[n];
+            if (imgs->render_index == OSDTYPE_SUB)
+                primary = imgs;
+            else if (imgs->render_index == OSDTYPE_SUB2)
+                secondary = imgs;
+        }
+        if (primary && secondary) {
+            int off0 = lrint((opts->sub_pos[0] - 100.0) * res.h / 100.0);
+            int off1 = lrint((opts->sub_pos[1] - 100.0) * res.h / 100.0);
+            if (off0 == off1) {
+                if (off0 != 0) {
+                    int pt, pb, st, sb;
+                    bool has_pri = get_sub_adjustable_bbox_y(primary, true, &pt, &pb);
+                    bool has_sec = get_sub_adjustable_bbox_y(secondary, false, &st, &sb);
+                    if (has_pri || has_sec) {
+                        int top = has_pri && has_sec ? MPMIN(pt, st)
+                                                     : (has_pri ? pt : st);
+                        int bottom = has_pri && has_sec ? MPMAX(pb, sb)
+                                                        : (has_pri ? pb : sb);
+                        int clamped = clamp_shift_y(top, bottom, off0, res.h);
+                        if (has_pri)
+                            shift_sub_parts_y(primary, true, clamped);
+                        if (has_sec)
+                            shift_sub_parts_y(secondary, false, clamped);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     for (int n = 0; n < list->num_items; n++) {
         struct sub_bitmaps *imgs = list->items[n];
         int order = imgs->render_index - OSDTYPE_SUB;
@@ -589,14 +644,7 @@ static void apply_sub_position(struct mp_subtitle_shared_opts *opts,
         if (!get_sub_adjustable_bbox_y(imgs, true, &top, &bottom))
             continue;
 
-        int clamped = offset;
-        if (res.h > 0) {
-            if (clamped < 0 && top + clamped < 0)
-                clamped = top > 0 ? -top : 0;
-            else if (clamped > 0 && bottom + clamped > res.h)
-                clamped = bottom < res.h ? res.h - bottom : 0;
-        }
-        shift_sub_parts_y(imgs, true, clamped);
+        shift_sub_parts_y(imgs, true, clamp_shift_y(top, bottom, offset, res.h));
     }
 }
 

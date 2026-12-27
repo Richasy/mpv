@@ -668,17 +668,44 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d,
         shared_opts->sub_pos[sd->order] != 100.0f && shared_opts->ass_style_override[sd->order]) {
         float offset = (100.0f - shared_opts->sub_pos[sd->order]) / 100.0f * h;
 
-        for (int n = 0; n < res->num_parts; n++) {
-            struct sub_bitmap *sub = &res->parts[n];
+        if (bottom_only) {
+            int gy0 = INT_MAX, gy1 = INT_MIN;
+            bool has_bottom = false;
+            for (int n = 0; n < res->num_parts; n++) {
+                struct sub_bitmap *sub = &res->parts[n];
+                if (sub->no_pos_adjust || sub->h <= 0)
+                    continue;
+                gy0 = MPMIN(gy0, sub->y);
+                gy1 = MPMAX(gy1, sub->y + sub->h);
+                has_bottom = true;
+            }
+            if (has_bottom) {
+                int dy = lrint(-offset);
+                if (dy < 0 && gy0 + dy < 0)
+                    dy = gy0 > 0 ? -gy0 : 0;
+                else if (dy > 0 && gy1 + dy > h)
+                    dy = gy1 < h ? h - gy1 : 0;
+                if (dy != 0) {
+                    for (int n = 0; n < res->num_parts; n++) {
+                        struct sub_bitmap *sub = &res->parts[n];
+                        if (!sub->no_pos_adjust)
+                            sub->y += dy;
+                    }
+                }
+            }
+        } else {
+            for (int n = 0; n < res->num_parts; n++) {
+                struct sub_bitmap *sub = &res->parts[n];
 
-            // Decide by heuristic whether this is a sub-title or something
-            // else (top-title, covering whole screen).
-            if (sub->y < h / 2)
-                continue;
+                // Decide by heuristic whether this is a sub-title or something
+                // else (top-title, covering whole screen).
+                if (sub->y < h / 2)
+                    continue;
 
-            // Allow moving up the subtitle, but only until it clips.
-            sub->y = MPMAX(sub->y - offset, 0);
-            sub->y = MPMIN(sub->y + sub->h, h) - sub->h;
+                // Allow moving up the subtitle, but only until it clips.
+                sub->y = MPMAX(sub->y - offset, 0);
+                sub->y = MPMIN(sub->y + sub->h, h) - sub->h;
+            }
         }
     }
 

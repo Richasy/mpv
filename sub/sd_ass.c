@@ -73,8 +73,7 @@ struct sd_ass_priv {
     int converted_unscaled_margin_v;
     bool ass_preserve_layout;
     bool last_bottom_only;
-    bool had_other_imgs;
-    bool had_bottom_imgs;
+    uint64_t last_bottom_run_sig;
     bool force_repack;
 };
 
@@ -867,6 +866,19 @@ static bool stabilize_layer_collision_order(void *tmp,
     return changed_any;
 }
 
+static bool is_ass_bottom_dialogue(const ASS_Track *track,
+                                   const struct ass_event_layout *item)
+{
+    if (item->is_explicit || item->valign != VALIGN_SUB)
+        return false;
+    int play_res_y = track->PlayResY > 0 ? track->PlayResY : MP_ASS_FONT_PLAYRESY;
+    // Bottom-aligned events whose MarginV lifts their baseline into the upper
+    // half of the script canvas are upper-screen text, not bottom dialogue.
+    if (item->orig_margin_v * 2 >= play_res_y)
+        return false;
+    return true;
+}
+
 ASS_Image *mp_ass_render_frame(
     ASS_Renderer *renderer, ASS_Track *track, long long ts, int *changed,
     const struct mp_ass_render_opts *opts)
@@ -922,7 +934,7 @@ ASS_Image *mp_ass_render_frame(
                     .render_margin_v = event->MarginV,
                     .render_read_order = event->ReadOrder,
                 };
-            bool is_bottom = !item.is_explicit && item.valign == VALIGN_SUB;
+            bool is_bottom = is_ass_bottom_dialogue(track, &item);
             bool keep = event_filter == MP_ASS_EVENT_ALL ||
                         (event_filter == MP_ASS_EVENT_BOTTOM_ONLY && is_bottom) ||
                         (event_filter == MP_ASS_EVENT_NON_BOTTOM_ONLY && !is_bottom);
@@ -1473,6 +1485,270 @@ static long long find_timestamp(struct sd *sd, double pts)
 
 #undef END
 
+static ASS_Image *clone_ass_image_list(void *talloc_ctx, const ASS_Image *src)
+{
+    ASS_Image *head = NULL;
+    ASS_Image **tail = &head;
+    for (const ASS_Image *img = src; img; img = img->next) {
+        if (img->w <= 0 || img->h <= 0 || !img->bitmap)
+            continue;
+        ASS_Image *copy = talloc_zero(talloc_ctx, ASS_Image);
+        *copy = *img;
+        copy->next = NULL;
+        copy->stride = img->w;
+        size_t size = (size_t)img->w * (size_t)img->h;
+        copy->bitmap = talloc_array(talloc_ctx, unsigned char, size);
+        memcpy_pic(copy->bitmap, img->bitmap, img->w, img->h,
+                   copy->stride, img->stride);
+        *tail = copy;
+        tail = &copy->next;
+    }
+    return head;
+}
+
+static void render_ass_bottom_only(struct sd *sd, ASS_Renderer *renderer,
+                                   ASS_Renderer *unscaled, ASS_Track *track,
+                                   long long ts, bool converted, bool no_ass,
+                                   int format, struct sub_bitmaps *res)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    struct mp_subtitle_opts *opts = sd->opts;
+    double prune_delay = opts->ass_prune_delay * 1000.0;
+    const struct sub_text_replacement *replacements = ctx->replacements;
+    int num_replacements = no_ass ? 0 : ctx->num_replacements;
+
+    int n_active = 0;
+    for (int n = 0; n < track->n_events; n++) {
+        ASS_Event *event = &track->events[n];
+        if (ts >= event->Start && ts < event->Start + event->Duration)
+            n_active++;
+    }
+
+    if (n_active == 0) {
+#if LIBASS_VERSION >= 0x01703010
+        ass_configure_prune(track, prune_delay);
+        if (prune_delay >= 0)
+            ass_prune_events(track, ts - prune_delay);
+#endif
+        bool repack = ctx->force_repack || !ctx->last_bottom_only ||
+                      ctx->last_bottom_run_sig != 0;
+        mp_sub_packer_pack_ass(ctx->packer, NULL, NULL, 0, repack,
+                               !converted, format, res);
+        ctx->force_repack = false;
+        ctx->last_bottom_only = true;
+        ctx->last_bottom_run_sig = 0;
+        return;
+    }
+
+    void *tmp = talloc_new(NULL);
+    struct ass_event_layout *active =
+        talloc_array(tmp, struct ass_event_layout, n_active);
+    int pos = 0;
+    for (int n = 0; n < track->n_events; n++) {
+        ASS_Event *event = &track->events[n];
+        if (ts < event->Start || ts >= event->Start + event->Duration)
+            continue;
+        char *rtext = replacement_text(replacements, num_replacements, event);
+        active[pos++] = inspect_ass_event_layout(track, event, rtext, n);
+    }
+
+    // Sort active events in ASS compositing order: (Layer, ReadOrder, index).
+    qsort(active, n_active, sizeof(*active), cmp_layout_by_layer_readorder);
+
+    int *event_run = talloc_array(tmp, int, n_active);
+    bool *run_is_bottom = talloc_array(tmp, bool, n_active);
+    int num_runs = 0;
+
+    // Partition events into z-order runs while keeping all bottom dialogue
+    // events on the same ASS Layer in one run so libass collision avoidance
+    // stays intact across multi-line bottom dialogue.
+    for (int start = 0; start < n_active;) {
+        int end = start + 1;
+        while (end < n_active && active[end].layer == active[start].layer)
+            end++;
+
+        int first_bottom = -1;
+        bool has_protected = false;
+        for (int i = start; i < end; i++) {
+            if (is_ass_bottom_dialogue(track, &active[i])) {
+                if (first_bottom < 0)
+                    first_bottom = i;
+            } else {
+                has_protected = true;
+            }
+        }
+
+        if (first_bottom < 0) {
+            int r = (num_runs > 0 && !run_is_bottom[num_runs - 1])
+                ? num_runs - 1 : num_runs++;
+            run_is_bottom[r] = false;
+            for (int i = start; i < end; i++)
+                event_run[i] = r;
+        } else if (!has_protected) {
+            int r = (num_runs > 0 && run_is_bottom[num_runs - 1])
+                ? num_runs - 1 : num_runs++;
+            run_is_bottom[r] = true;
+            for (int i = start; i < end; i++)
+                event_run[i] = r;
+        } else {
+            bool has_p_before = first_bottom > start;
+            if (has_p_before) {
+                int r = (num_runs > 0 && !run_is_bottom[num_runs - 1])
+                    ? num_runs - 1 : num_runs++;
+                run_is_bottom[r] = false;
+                for (int i = start; i < first_bottom; i++)
+                    event_run[i] = r;
+            }
+
+            int r_bottom = (num_runs > 0 && run_is_bottom[num_runs - 1])
+                ? num_runs - 1 : num_runs++;
+            run_is_bottom[r_bottom] = true;
+
+            bool has_p_after = false;
+            for (int i = first_bottom; i < end; i++) {
+                if (is_ass_bottom_dialogue(track, &active[i])) {
+                    event_run[i] = r_bottom;
+                } else {
+                    has_p_after = true;
+                }
+            }
+
+            if (has_p_after) {
+                int r_after = num_runs++;
+                run_is_bottom[r_after] = false;
+                for (int i = first_bottom; i < end; i++) {
+                    if (!is_ass_bottom_dialogue(track, &active[i]))
+                        event_run[i] = r_after;
+                }
+            }
+        }
+        start = end;
+    }
+
+    int n_bottom_runs = 0, n_other_runs = 0;
+    for (int r = 0; r < num_runs; r++) {
+        if (run_is_bottom[r])
+            n_bottom_runs++;
+        else
+            n_other_runs++;
+    }
+    bool multi_pass = (n_bottom_runs > 1 || n_other_runs > 1);
+
+    int *saved_margin_v = talloc_array(tmp, int, n_active);
+    int *saved_read_order = talloc_array(tmp, int, n_active);
+    long long *saved_duration = talloc_array(tmp, long long, n_active);
+    for (int i = 0; i < n_active; i++) {
+        ASS_Event *event = &track->events[active[i].index];
+        saved_margin_v[i] = event->MarginV;
+        saved_read_order[i] = event->ReadOrder;
+        saved_duration[i] = event->Duration;
+    }
+
+#if LIBASS_VERSION >= 0x01703010
+    ass_configure_prune(track, -1);
+#endif
+
+    ASS_Image **lists = talloc_zero_array(tmp, ASS_Image *, num_runs);
+    bool *no_pos = talloc_zero_array(tmp, bool, num_runs);
+    struct ass_event_layout *run_items =
+        talloc_array(tmp, struct ass_event_layout, n_active);
+    bool any_changed = false;
+    uint64_t run_sig = 0xcbf29ce484222325ULL;
+
+    for (int r = 0; r < num_runs; r++) {
+        bool is_bottom = run_is_bottom[r];
+        no_pos[r] = !is_bottom;
+        ASS_Renderer *r_ctx = is_bottom ? renderer : unscaled;
+        if (!r_ctx) {
+            run_sig = (run_sig ^ (uint64_t)(is_bottom ? 1 : 0)) * 0x100000001b3ULL;
+            continue;
+        }
+
+        int n_run = 0;
+        for (int i = 0; i < n_active; i++) {
+            ASS_Event *event = &track->events[active[i].index];
+            if (event_run[i] != r) {
+                event->Duration = 0;
+                continue;
+            }
+            struct ass_event_layout item = active[i];
+            item.hidden = false;
+            item.render_margin_v = saved_margin_v[i];
+            item.render_read_order = saved_read_order[i];
+            if (!is_bottom) {
+                if (converted && ctx->converted_unscaled_margin_v > 0 &&
+                    saved_margin_v[i] == 0)
+                {
+                    item.render_margin_v = ctx->converted_unscaled_margin_v;
+                }
+            } else if (ctx->ass_preserve_layout && !item.is_explicit &&
+                       item.valign == VALIGN_SUB && item.orig_margin_v > 0)
+            {
+                item.render_margin_v = scale_ass_margin_v(
+                    item.orig_margin_v, track->PlayResY, ctx->ass_font_scale);
+            }
+            run_items[n_run++] = item;
+        }
+
+        if (is_bottom && ctx->ass_preserve_layout && n_run >= 2)
+            stabilize_layer_collision_order(tmp, run_items, n_run);
+
+        for (int k = 0; k < n_run; k++) {
+            ASS_Event *event = &track->events[run_items[k].index];
+            event->Text = run_items[k].render_text;
+            event->MarginV = run_items[k].render_margin_v;
+            event->ReadOrder = run_items[k].render_read_order;
+            event->Duration = saved_duration[0]; // overwritten below
+        }
+        for (int i = 0; i < n_active; i++) {
+            if (event_run[i] == r)
+                track->events[active[i].index].Duration = saved_duration[i];
+        }
+
+        int run_changed = 0;
+        ASS_Image *imgs = ass_render_frame(r_ctx, track, ts, &run_changed);
+        if (run_changed)
+            any_changed = true;
+
+        bool reused_later = false;
+        if (multi_pass && imgs) {
+            for (int r2 = r + 1; r2 < num_runs; r2++) {
+                if (run_is_bottom[r2] == is_bottom) {
+                    reused_later = true;
+                    break;
+                }
+            }
+        }
+        lists[r] = reused_later ? clone_ass_image_list(tmp, imgs) : imgs;
+
+        uint64_t tag = (is_bottom ? 1ULL : 0ULL) | ((lists[r] != NULL) ? 2ULL : 0ULL);
+        run_sig = (run_sig ^ (tag + 1)) * 0x100000001b3ULL;
+    }
+
+    for (int i = 0; i < n_active; i++) {
+        ASS_Event *event = &track->events[active[i].index];
+        event->Text = active[i].orig_text;
+        event->MarginV = saved_margin_v[i];
+        event->ReadOrder = saved_read_order[i];
+        event->Duration = saved_duration[i];
+    }
+
+#if LIBASS_VERSION >= 0x01703010
+    ass_configure_prune(track, prune_delay);
+    if (prune_delay >= 0)
+        ass_prune_events(track, ts - prune_delay);
+#endif
+
+    bool repack = any_changed || multi_pass || ctx->force_repack ||
+                  !ctx->last_bottom_only || run_sig != ctx->last_bottom_run_sig;
+    mp_sub_packer_pack_ass(ctx->packer, lists, no_pos, num_runs, repack,
+                           !converted, format, res);
+    ctx->force_repack = false;
+    ctx->last_bottom_only = true;
+    ctx->last_bottom_run_sig = run_sig;
+    talloc_free(tmp);
+}
+
 static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
                                        int format, double pts)
 {
@@ -1544,8 +1820,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
         mp_sub_packer_pack_ass(ctx->packer, &imgs, NULL, 1, repack, !converted, format, res);
         ctx->force_repack = false;
         ctx->last_bottom_only = false;
-        ctx->had_other_imgs = false;
-        ctx->had_bottom_imgs = false;
+        ctx->last_bottom_run_sig = 0;
     } else {
         if (!ctx->ass_renderer_unscaled) {
             ctx->ass_renderer_unscaled = ass_renderer_init(ctx->ass_library);
@@ -1572,52 +1847,8 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
             }
         }
 
-        int changed_other = 0;
-        ASS_Image *other_imgs = NULL;
-        if (unscaled) {
-            struct mp_ass_render_opts other_opts = {
-                .replacements = ctx->replacements,
-                .num_replacements = no_ass ? 0 : ctx->num_replacements,
-                .prune_delay = opts->ass_prune_delay * 1000.0,
-                .font_scale = ctx->ass_base_font_scale,
-                .preserve_layout = false,
-                .event_filter = MP_ASS_EVENT_NON_BOTTOM_ONLY,
-                .defer_prune = true,
-                .unscaled_default_margin_v = converted ? ctx->converted_unscaled_margin_v : 0,
-            };
-            other_imgs = mp_ass_render_frame(
-                unscaled, track, ts, &changed_other, &other_opts);
-        }
-        bool has_other = other_imgs != NULL;
-        if (has_other != ctx->had_other_imgs)
-            changed_other = 1;
-        ctx->had_other_imgs = has_other;
-
-        int changed_bottom = 0;
-        struct mp_ass_render_opts bottom_opts = {
-            .replacements = ctx->replacements,
-            .num_replacements = no_ass ? 0 : ctx->num_replacements,
-            .prune_delay = opts->ass_prune_delay * 1000.0,
-            .font_scale = ctx->ass_font_scale,
-            .preserve_layout = ctx->ass_preserve_layout,
-            .event_filter = MP_ASS_EVENT_BOTTOM_ONLY,
-            .defer_prune = false,
-        };
-        ASS_Image *bottom_imgs = mp_ass_render_frame(
-            renderer, track, ts, &changed_bottom, &bottom_opts);
-        bool has_bottom = bottom_imgs != NULL;
-        if (has_bottom != ctx->had_bottom_imgs)
-            changed_bottom = 1;
-        ctx->had_bottom_imgs = has_bottom;
-
-        ASS_Image *lists[2] = { other_imgs, bottom_imgs };
-        static const bool no_pos[2] = { true, false };
-        bool repack = changed_other || changed_bottom ||
-            ctx->force_repack || !ctx->last_bottom_only;
-        mp_sub_packer_pack_ass(ctx->packer, lists, no_pos, 2, repack,
-                               !converted, format, res);
-        ctx->force_repack = false;
-        ctx->last_bottom_only = true;
+        render_ass_bottom_only(sd, renderer, unscaled, track, ts,
+                               converted, no_ass, format, res);
     }
 
 done:

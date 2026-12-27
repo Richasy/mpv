@@ -609,12 +609,18 @@ struct ass_event_layout {
     bool has_static_pos;
     bool has_move_coords;
     bool has_clip;
+    bool has_rect_clip;
+    bool has_non_rect_clip;
     bool has_org;
     bool has_sign_transform;
     double pos_x;
     double pos_y;
     double move_x2;
     double move_y2;
+    double clip_x0;
+    double clip_y0;
+    double clip_x1;
+    double clip_y1;
     bool detect_collisions;
     bool hidden;
     char *orig_text;
@@ -837,6 +843,7 @@ static struct ass_event_layout inspect_ass_event_layout(
     int align = style_align;
     int line_count = 1;
     double font_size = (style && style->FontSize > 0.0) ? style->FontSize : 0.0;
+    bool has_inline_fs = false;
     bool parsed_align = false;
     bool parsed_pos_move = false;
     bool is_scroll = ass_effect_is_scroll(event->Effect);
@@ -846,11 +853,14 @@ static struct ass_event_layout inspect_ass_event_layout(
     bool has_static_pos = false;
     bool has_move_coords = false;
     bool has_clip = false;
+    bool has_rect_clip = false;
+    bool has_non_rect_clip = false;
     bool has_org = false;
     bool has_sign_transform = style && fabs(style->Angle) > 1e-4;
     bool has_t = false;
     double pos_x = 0.0, pos_y = 0.0;
     double move_x2 = 0.0, move_y2 = 0.0;
+    double clip_x0 = 0.0, clip_y0 = 0.0, clip_x1 = 0.0, clip_y1 = 0.0;
 
     if (render_text) {
         const char *p = render_text;
@@ -904,8 +914,13 @@ static struct ass_event_layout inspect_ass_event_layout(
                 if (has_paren && match_ass_tag(&t, "t") && t == tag_end) {
                     has_t = true;
                     if (arg_start && arg_end > arg_start) {
+                        bool t_clip = false;
                         scan_ass_transform_tags(arg_start, arg_end,
-                                                &has_clip, &has_sign_transform);
+                                                &t_clip, &has_sign_transform);
+                        if (t_clip) {
+                            has_clip = true;
+                            has_non_rect_clip = true;
+                        }
                     }
                 } else if (has_paren && match_ass_tag(&t, "pos") && t == tag_end) {
                     has_pos_or_move = true;
@@ -933,11 +948,21 @@ static struct ass_event_layout inspect_ass_event_layout(
                             move_y2 = y2;
                         }
                     }
-                } else if (has_paren &&
-                           (match_ass_tag(&t, "clip") || match_ass_tag(&t, "iclip")) &&
-                           t == tag_end)
-                {
+                } else if (has_paren && match_ass_tag(&t, "clip") && t == tag_end) {
                     has_clip = true;
+                    double cx0 = 0.0, cy0 = 0.0, cx1 = 0.0, cy1 = 0.0;
+                    if (arg_start && parse_ass_move_xy(arg_start, arg_end, &cx0, &cy0, &cx1, &cy1)) {
+                        has_rect_clip = true;
+                        clip_x0 = MPMIN(cx0, cx1);
+                        clip_y0 = MPMIN(cy0, cy1);
+                        clip_x1 = MPMAX(cx0, cx1);
+                        clip_y1 = MPMAX(cy0, cy1);
+                    } else {
+                        has_non_rect_clip = true;
+                    }
+                } else if (has_paren && match_ass_tag(&t, "iclip") && t == tag_end) {
+                    has_clip = true;
+                    has_non_rect_clip = true;
                 } else if (has_paren && match_ass_tag(&t, "org") && t == tag_end) {
                     // \org only changes the rotation pivot and is inert without rotation.
                     has_org = true;
@@ -956,8 +981,14 @@ static struct ass_event_layout inspect_ass_event_layout(
                            (t == tag_end || !ass_is_ascii_alpha(*t)))
                 {
                     double fs = 0.0;
-                    if (parse_ass_double(t, tag_end, &fs, NULL) && fs > font_size)
-                        font_size = fs;
+                    if (parse_ass_double(t, tag_end, &fs, NULL) && fs > 0.0) {
+                        if (!has_inline_fs) {
+                            font_size = fs;
+                            has_inline_fs = true;
+                        } else if (fs > font_size) {
+                            font_size = fs;
+                        }
+                    }
                 } else if (match_ass_tag(&t, "frz") || match_ass_tag(&t, "frx") ||
                            match_ass_tag(&t, "fry") || match_ass_tag(&t, "fax") ||
                            match_ass_tag(&t, "fay") ||
@@ -1019,12 +1050,18 @@ static struct ass_event_layout inspect_ass_event_layout(
         .has_static_pos = has_static_pos,
         .has_move_coords = has_move_coords,
         .has_clip = has_clip,
+        .has_rect_clip = has_rect_clip,
+        .has_non_rect_clip = has_non_rect_clip,
         .has_org = has_org,
         .has_sign_transform = has_sign_transform,
         .pos_x = pos_x,
         .pos_y = pos_y,
         .move_x2 = move_x2,
         .move_y2 = move_y2,
+        .clip_x0 = clip_x0,
+        .clip_y0 = clip_y0,
+        .clip_x1 = clip_x1,
+        .clip_y1 = clip_y1,
         .detect_collisions = detect_collisions,
         .orig_text = event->Text,
         .render_text = render_text,
@@ -2224,20 +2261,31 @@ static void render_ass_bottom_only(struct sd *sd, ASS_Renderer *renderer,
             continue;
         }
 
-        if (item->has_static_pos && !item->has_clip &&
-            play_w > 0.0 && play_h > 0.0)
-        {
-            if (!authored_y_in_bottom_band(item, item->pos_y, play_h))
+        if (item->has_static_pos && play_w > 0.0 && play_h > 0.0) {
+            bool clip_allows_authored = !item->has_clip;
+            if (item->has_clip && item->has_rect_clip && !item->has_non_rect_clip) {
+                // Allow rectangular gradient/wipe \clip karaoke to cluster by
+                // authored \pos when the clip box covers pos_x and the bottom band
+                // (never letting a centered \pos clipped into a corner bypass probing).
+                if (item->clip_x0 <= item->pos_x && item->pos_x <= item->clip_x1 &&
+                    item->clip_y1 >= (play_h * 2.0) / 3.0)
+                {
+                    clip_allows_authored = true;
+                }
+            }
+            if (clip_allows_authored) {
+                if (!authored_y_in_bottom_band(item, item->pos_y, play_h))
+                    continue;
+                authored_pos[n_authored_pos++] = (struct authored_pos_entry){
+                    .active_idx = idx,
+                    .style_index = item->style_index,
+                    .align = item->align,
+                    .ax = item->pos_x,
+                    .ay = item->pos_y,
+                    .font_size = estimate_ass_font_size(item, play_h),
+                };
                 continue;
-            authored_pos[n_authored_pos++] = (struct authored_pos_entry){
-                .active_idx = idx,
-                .style_index = item->style_index,
-                .align = item->align,
-                .ax = item->pos_x,
-                .ay = item->pos_y,
-                .font_size = estimate_ass_font_size(item, play_h),
-            };
-            continue;
+            }
         }
 
         probe_indices[n_probe++] = idx;

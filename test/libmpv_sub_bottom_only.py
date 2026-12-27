@@ -1079,6 +1079,57 @@ def test_ass_explicit_bottom_subtitles(mpv, tmpdir: Path):
         finally:
             mpv.mpv_terminate_destroy(ctx)
 
+    # Case 7: Gradient-\clip per-syllable karaoke + fake-centered corner-\clip logo
+    # + smaller inline \fs mid-screen sign protection.
+    grad_k = tmpdir / "gradient_clip_karaoke.ass"
+    gk_lines = [
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+        "Style: K,Arial,40,&H00FFFFFF,&H00FFFFFF,&H000000FF,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,2,0,5,20,20,20,1\n"
+        "Style: Big,Arial,60,&H0000FF00,&H0000FF00,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1\n\n"
+        "[Events]\n"
+        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Big,,0,0,0,,{\\an8\\fs24\\pos(640,445)}SMALL MID SIGN\n"
+        "Dialogue: 0,0:00:00.00,0:00:08.00,Big,,0,0,0,,{\\an2\\fs28\\pos(640,680)\\clip(40,630,220,715)}FAKE CENTER CORNER CLIP\n"
+    ]
+    for i, ch in enumerate("GRADIENT"):
+        x = 310 + i * 94
+        gk_lines.append(f"Dialogue: 0,0:00:00.00,0:00:08.00,K,,0,0,0,,{{\\an5\\pos({x},685)\\clip(0,660,1280,685)}}{ch}\n")
+        gk_lines.append(f"Dialogue: 1,0:00:00.00,0:00:08.00,K,,0,0,0,,{{\\an5\\pos({x},685)\\clip(0,685,1280,715)\\1c&H00FFFF&}}{ch}\n")
+    grad_k.write_text("".join(gk_lines), encoding="utf-8")
+
+    ctx = open_fixture(mpv, grad_k, force_rgba=False)
+    try:
+        w, h, st, b0 = snap(mpv, ctx, 100, 1.0, False)
+        _, mid_px, mid_h = region_stats(w, h, st, b0, 400, 420, 880, 490)
+        _, cc_px, cc_h = region_stats(w, h, st, b0, 0, 620, 230, h)
+        g0, g0_px, _ = region_stats(w, h, st, b0, 240, 620, w, h)
+        assert mid_px > 50 and g0 and g0_px > 500
+
+        _, _, _, b_up = snap(mpv, ctx, 80, 1.0, True)
+        _, _, mid_up = region_stats(w, h, st, b_up, 400, 420, 880, 490)
+        _, _, cc_up = region_stats(w, h, st, b_up, 0, 620, 230, h)
+        _, leftover, _ = region_stats(w, h, st, b_up, 240, 620, w, h)
+        g_up, g_up_px, _ = region_stats(w, h, st, b_up, 240, 470, w, 620)
+        assert mid_up == mid_h, "smaller inline \\fs mid-screen sign moved"
+        assert cc_up == cc_h, "fake-centered corner \\clip logo moved"
+        assert leftover == 0 and g_up and g_up_px >= g0_px * 0.95
+
+        _, _, _, b_sc = snap(mpv, ctx, 100, 1.4, True)
+        _, _, mid_sc = region_stats(w, h, st, b_sc, 400, 420, 880, 490)
+        g_sc, g_sc_px, _ = region_stats(w, h, st, b_sc, 0, 560, w, h)
+        assert mid_sc == mid_h
+        assert g_sc and (g_sc[3] - g_sc[1]) > (g0[3] - g0[1]) * 1.25 and g_sc_px > g0_px * 1.4
+    finally:
+        mpv.mpv_terminate_destroy(ctx)
+
 
 def main():
     parser = argparse.ArgumentParser()

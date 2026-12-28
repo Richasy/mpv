@@ -41,6 +41,7 @@ err() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 readonly DEFAULT_FFMPEG_COMMIT=63619f49028ff8f828c8d18b0e45c2f9aa804768
 readonly DEFAULT_LIBPLACEBO_COMMIT=edb10622de384b7dc899e51ad404942794914812
 readonly FREETYPE2_COMMIT=cee8c45a74ccf249caad9d926d0d8f11e283f5c8
+readonly LIBASS_COMMIT=09cf8a213e6e758f65948e6376bde7a1019a0451
 readonly DAVS2_COMMIT=21d64c8f8e36af71fc7a488cd6f789c86cdd1200
 readonly UAVS3D_COMMIT=0e20d2c291853f196c68922a264bcd8471d75b68
 readonly AVS_PATCH_COMMIT=6788d317a3a67c44f799d02c4ff83f95d6b10165
@@ -251,6 +252,11 @@ build() {
     rm -rf "$SRC_PACKAGES/curl" 2>/dev/null || true
     rm -rf "$BUILD_DIR/packages/curl-prefix" 2>/dev/null || true
 
+    # Reapply the pinned libass variable-font and DirectWrite fallback patch on every build.
+    log "Removing libass cache to force exact re-clone and patch..."
+    rm -rf "$SRC_PACKAGES/libass" "$BUILD_DIR/packages/libass-prefix" 2>/dev/null || true
+    rm -f "$MINGW_PREFIX/lib/libass"* "$MINGW_PREFIX/lib/pkgconfig/libass.pc" 2>/dev/null || true
+
     # Force whisper re-build
     log "Removing whisper cache to force rebuild..."
     rm -rf "$SRC_PACKAGES/whisper" 2>/dev/null || true
@@ -415,6 +421,9 @@ collect() {
     local FFMPEG_BUILD_COMMIT="unknown"
     local FREETYPE2_BUILD_COMMIT="unknown"
     local FREETYPE2_STAMP_COMMIT="unknown"
+    local LIBASS_BUILD_COMMIT="unknown"
+    local LIBASS_PATCH_STAMP="unknown"
+    local LIBASS_PATCH_EXPECTED="unknown"
     local CURL_BUILD_COMMIT="unknown"
     local LIBPLACEBO_BUILD_COMMIT="unknown"
     local DAVS2_BUILD_COMMIT="unknown"
@@ -438,6 +447,13 @@ collect() {
     if git -C "$SRC_PACKAGES/curl" rev-parse HEAD >/dev/null 2>&1; then
         CURL_BUILD_COMMIT=$(git -C "$SRC_PACKAGES/curl" rev-parse HEAD)
     fi
+    if git -C "$SRC_PACKAGES/libass" rev-parse HEAD >/dev/null 2>&1; then
+        LIBASS_BUILD_COMMIT=$(git -C "$SRC_PACKAGES/libass" rev-parse HEAD)
+    fi
+    if [ -f "$BUILD_DIR/packages/libass-prefix/src/libass-stamp/PATCH_SHA256" ]; then
+        LIBASS_PATCH_STAMP=$(tr -d '\r\n' < "$BUILD_DIR/packages/libass-prefix/src/libass-stamp/PATCH_SHA256")
+    fi
+    LIBASS_PATCH_EXPECTED=$(sha256sum "$WINBUILD_DIR/packages/libass-0001-variable-font-weight-and-directwrite-fallback.patch" | awk '{print $1}')
     if git -C "$SRC_PACKAGES/libplacebo" rev-parse HEAD >/dev/null 2>&1; then
         LIBPLACEBO_BUILD_COMMIT=$(git -C "$SRC_PACKAGES/libplacebo" rev-parse HEAD)
     fi
@@ -459,6 +475,13 @@ collect() {
        ! grep -Eq '^[[:space:]]*#define[[:space:]]+FREETYPE_MAJOR[[:space:]]+2\b' "$FT_HEADER" ||
        ! grep -Eq '^[[:space:]]*#define[[:space:]]+FREETYPE_MINOR[[:space:]]+15\b' "$FT_HEADER"; then
         err "freetype2 installed header check failed at $FT_HEADER (expected FreeType 2.15.x)"
+    fi
+    if [ "$LIBASS_BUILD_COMMIT" != "$LIBASS_COMMIT" ]; then
+        err "libass source mismatch: expected $LIBASS_COMMIT, got $LIBASS_BUILD_COMMIT"
+    fi
+    if [ ! -f "$BUILD_DIR/packages/libass-prefix/src/libass-stamp/libass-install" ] ||
+       [ "$LIBASS_PATCH_STAMP" != "$LIBASS_PATCH_EXPECTED" ]; then
+        err "libass installed patch stamp mismatch for $ARCH: expected $LIBASS_PATCH_EXPECTED, got $LIBASS_PATCH_STAMP"
     fi
     if [ "$DAVS2_BUILD_COMMIT" != "$DAVS2_COMMIT" ]; then
         err "davs2 source mismatch: expected $DAVS2_COMMIT, got $DAVS2_BUILD_COMMIT"
@@ -486,6 +509,8 @@ collect() {
 mpv_commit=$MPV_BUILD_COMMIT
 ffmpeg_commit=$FFMPEG_BUILD_COMMIT
 freetype2_commit=$FREETYPE2_BUILD_COMMIT
+libass_commit=$LIBASS_BUILD_COMMIT
+libass_vf_fallback_patch_sha256=$LIBASS_PATCH_STAMP
 curl_commit=$CURL_BUILD_COMMIT
 curl_ip_preference_patch_sha256=$(sha256sum "$WINBUILD_DIR/packages/curl-0001-ip-family-preference.patch" | awk '{print $1}')
 libplacebo_commit=$LIBPLACEBO_BUILD_COMMIT

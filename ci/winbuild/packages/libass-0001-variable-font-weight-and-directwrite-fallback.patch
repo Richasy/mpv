@@ -1,0 +1,268 @@
+diff --git a/libass/ass_directwrite.c b/libass/ass_directwrite.c
+index 9006c7e..ae9718b 100644
+--- a/libass/ass_directwrite.c
++++ b/libass/ass_directwrite.c
+@@ -26,6 +26,7 @@
+ #include "dwrite_c.h"
+ 
+ #include "ass_directwrite.h"
++#include "ass_string.h"
+ #include "ass_utils.h"
+ 
+ #define FALLBACK_DEFAULT_FONT L"Arial"
+@@ -141,6 +142,11 @@ static HRESULT STDMETHODCALLTYPE FallbackLogTextRenderer_DrawGlyphRun(
+     if (FAILED(hr))
+         return E_FAIL;
+ 
++    if (*font) {
++        IDWriteFont_Release(*font);
++        *font = NULL;
++    }
++
+     hr = IDWriteFontCollection_GetFontFromFontFace(font_coll, glyphRun->fontFace,
+                                                    font);
+     IDWriteFontCollection_Release(font_coll);
+@@ -508,29 +514,29 @@ cleanup:
+     return mbName;
+ }
+ 
+-static char *get_fallback(void *priv, ASS_Library *lib,
+-                          const char *base, uint32_t codepoint)
++static char *resolve_fallback_family(IDWriteFactory *dw_factory,
++                                     const wchar_t *base_family,
++                                     const wchar_t *char_string,
++                                     int char_len,
++                                     uint32_t codepoint)
+ {
+     HRESULT hr;
+-    ProviderPrivate *provider_priv = (ProviderPrivate *)priv;
+-    IDWriteFactory *dw_factory = provider_priv->factory;
+     IDWriteTextFormat *text_format = NULL;
+     IDWriteTextLayout *text_layout = NULL;
+     FallbackLogTextRenderer renderer;
+ 
+     init_FallbackLogTextRenderer(&renderer, dw_factory);
+ 
+-    hr = IDWriteFactory_CreateTextFormat(dw_factory, FALLBACK_DEFAULT_FONT, NULL,
+-            DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
++    // Request REGULAR rather than MEDIUM so WIN32_FAMILY_NAMES resolves to the
++    // base Win32 family (with both Regular and Bold faces) instead of a
++    // weight-qualified single-face subfamily such as Medium or Semibold.
++    hr = IDWriteFactory_CreateTextFormat(dw_factory, base_family, NULL,
++            DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_NORMAL,
+             DWRITE_FONT_STRETCH_NORMAL, 1.0f, L"", &text_format);
+     if (FAILED(hr)) {
+         return NULL;
+     }
+ 
+-    // Encode codepoint as UTF-16
+-    wchar_t char_string[2];
+-    int char_len = encode_utf16(char_string, codepoint);
+-
+     // Create a text_layout, a high-level text rendering facility, using
+     // the given codepoint and dummy format.
+     hr = IDWriteFactory_CreateTextLayout(dw_factory, char_string, char_len, text_format,
+@@ -590,6 +596,50 @@ static char *get_fallback(void *priv, ASS_Library *lib,
+     return family;
+ }
+ 
++static char *get_fallback(void *priv, ASS_Library *lib,
++                          const char *base, uint32_t codepoint)
++{
++    ProviderPrivate *provider_priv = (ProviderPrivate *)priv;
++    IDWriteFactory *dw_factory = provider_priv->factory;
++
++    // Encode codepoint as UTF-16
++    wchar_t char_string[2];
++    int char_len = encode_utf16(char_string, codepoint);
++
++    if (base && *base) {
++        const char *resolved_base = base;
++        for (size_t i = 0; i < sizeof(font_substitutions) / sizeof(font_substitutions[0]); i++) {
++            if (ass_strcasecmp(base, font_substitutions[i].from) == 0) {
++                resolved_base = font_substitutions[i].to;
++                break;
++            }
++        }
++
++        if (ass_strcasecmp(resolved_base, "Arial") != 0) {
++            int wlen = MultiByteToWideChar(CP_UTF8, 0, resolved_base, -1, NULL, 0);
++            if (wlen > 0) {
++                wchar_t *base_w = malloc((size_t)wlen * sizeof(wchar_t));
++                if (base_w) {
++                    if (MultiByteToWideChar(CP_UTF8, 0, resolved_base, -1, base_w, wlen) > 0) {
++                        char *family = resolve_fallback_family(
++                            dw_factory, base_w, char_string, char_len, codepoint);
++                        if (family && ass_strcasecmp(family, base) != 0 &&
++                            ass_strcasecmp(family, resolved_base) != 0) {
++                            free(base_w);
++                            return family;
++                        }
++                        free(family);
++                    }
++                    free(base_w);
++                }
++            }
++        }
++    }
++
++    return resolve_fallback_family(
++        dw_factory, FALLBACK_DEFAULT_FONT, char_string, char_len, codepoint);
++}
++
+ #define FONT_TYPE IDWriteFontFace3
+ #include "ass_directwrite_info_template.h"
+ #undef FONT_TYPE
+diff --git a/libass/ass_font.c b/libass/ass_font.c
+index 380d868..bc8e81c 100644
+--- a/libass/ass_font.c
++++ b/libass/ass_font.c
+@@ -28,6 +28,7 @@
+ #include FT_OUTLINE_H
+ #include FT_TRUETYPE_IDS_H
+ #include FT_TYPE1_TABLES_H
++#include FT_MULTIPLE_MASTERS_H
+ #include <limits.h>
+ 
+ #include "ass.h"
+@@ -494,6 +495,55 @@ FT_Face ass_face_stream(ASS_Library *lib, FT_Library ftlib, const char *name,
+     return face;
+ }
+ 
++static int apply_var_weight(FT_Library ftlib, FT_Face face,
++                            unsigned requested_weight)
++{
++    if (!FT_HAS_MULTIPLE_MASTERS(face) || !requested_weight)
++        return 0;
++
++    FT_MM_Var *mm_var = NULL;
++    if (FT_Get_MM_Var(face, &mm_var) || !mm_var)
++        return 0;
++
++    int applied_weight = 0;
++    if (mm_var->num_axis > 0) {
++        FT_Fixed *coords = calloc(mm_var->num_axis, sizeof(*coords));
++        if (coords) {
++            bool have_current = !FT_Get_Var_Design_Coordinates(
++                face, mm_var->num_axis, coords);
++            int wght_index = -1;
++            for (FT_UInt i = 0; i < mm_var->num_axis; i++) {
++                if (!have_current)
++                    coords[i] = mm_var->axis[i].def;
++                if (mm_var->axis[i].tag == FT_MAKE_TAG('w', 'g', 'h', 't'))
++                    wght_index = (int) i;
++            }
++            if (wght_index >= 0) {
++                FT_Fixed min_v = mm_var->axis[wght_index].minimum;
++                FT_Fixed max_v = mm_var->axis[wght_index].maximum;
++                if (min_v > 0 && max_v >= min_v) {
++                    unsigned clamped = requested_weight > 1000 ? 1000 : requested_weight;
++                    int64_t target = ((int64_t) clamped) << 16;
++                    if (target < (int64_t) min_v)
++                        target = (int64_t) min_v;
++                    else if (target > (int64_t) max_v)
++                        target = (int64_t) max_v;
++                    coords[wght_index] = (FT_Fixed) target;
++                    if (!FT_Set_Var_Design_Coordinates(face, mm_var->num_axis, coords)) {
++                        int64_t rounded = (target + 0x8000) >> 16;
++                        if (rounded > 0 && rounded <= 10000)
++                            applied_weight = (int) rounded;
++                    }
++                }
++            }
++            free(coords);
++        }
++    }
++
++    FT_Done_MM_Var(ftlib, mm_var);
++    return applied_weight;
++}
++
+ /**
+  * \brief Select a face with the given charcode and add it to ASS_Font
+  * \return index of the new face in font->faces, -1 if failed
+@@ -536,10 +586,12 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
+         return -1;
+ 
+     ass_charmap_magic(font->library, face);
++    int var_weight = apply_var_weight(font->ftlibrary, face, font->desc.bold);
+     set_font_metrics(face);
+ 
+     font->faces[font->n_faces] = face;
+     font->faces_uid[font->n_faces] = uid;
++    font->faces_weight[font->n_faces] = var_weight;
+     if (!ass_create_hb_font(font, font->n_faces)) {
+         FT_Done_Face(face);
+         goto fail;
+@@ -806,10 +858,13 @@ bool ass_font_get_glyph(ASS_Font *font, int face_index, int index,
+     }
+ 
+     FT_Long style_flags = ass_face_get_style_flags(face);
++    int face_weight = font->faces_weight[face_index]
++        ? font->faces_weight[face_index]
++        : ass_face_get_weight(face);
+     if (!(style_flags & FT_STYLE_FLAG_ITALIC) && (font->desc.italic > 55))
+         ass_glyph_italicize(face);
+     if (!(style_flags & FT_STYLE_FLAG_BOLD) &&
+-        font->desc.bold > ass_face_get_weight(face) + 150)
++        font->desc.bold > face_weight + 150)
+         ass_glyph_embolden(face->glyph);
+     return true;
+ }
+diff --git a/libass/ass_font.h b/libass/ass_font.h
+index 98c108a..76fed4a 100644
+--- a/libass/ass_font.h
++++ b/libass/ass_font.h
+@@ -45,6 +45,7 @@ struct ass_font {
+     FT_Library ftlibrary;
+     int faces_uid[ASS_FONT_MAX_FACES];
+     FT_Face faces[ASS_FONT_MAX_FACES];
++    int faces_weight[ASS_FONT_MAX_FACES];
+     struct hb_font_t *hb_fonts[ASS_FONT_MAX_FACES];
+     int n_faces;
+ };
+diff --git a/libass/ass_shaper.c b/libass/ass_shaper.c
+index 59efe0a..4b3ae7b 100644
+--- a/libass/ass_shaper.c
++++ b/libass/ass_shaper.c
+@@ -458,6 +458,14 @@ bool ass_create_hb_font(ASS_Font *font, int index)
+     if (hb_font_is_immutable(hb_font))
+         return false;
+ 
++    if (font->faces_weight[index] > 0) {
++        hb_variation_t variation = {
++            .tag = HB_TAG('w', 'g', 'h', 't'),
++            .value = (float) font->faces_weight[index],
++        };
++        hb_font_set_variations(hb_font, &variation, 1);
++    }
++
+     font->hb_fonts[index] = hb_font;
+ 
+     return true;
+@@ -736,8 +744,11 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
+             !hb_segment_properties_equal(&props, &shaper->last_props) ||
+             memcmp(shaper->features, shaper->last_features, sizeof(shaper->last_features))) {
+             hb_shape_plan_destroy(shaper->last_plan);
+-            shaper->last_plan = hb_shape_plan_create_cached(hb_font_get_face(font),
+-                    &props, shaper->features, shaper->n_features, shapers);
++            unsigned int num_coords = 0;
++            const int *coords = hb_font_get_var_coords_normalized(font, &num_coords);
++            shaper->last_plan = hb_shape_plan_create_cached2(hb_font_get_face(font),
++                    &props, shaper->features, shaper->n_features,
++                    coords, num_coords, shapers);
+             shaper->last_props = props;
+             memcpy(shaper->last_features, shaper->features, sizeof(shaper->last_features));
+         }
+diff --git a/libass/dwrite_c.h b/libass/dwrite_c.h
+index 686a471..d1a7dde 100644
+--- a/libass/dwrite_c.h
++++ b/libass/dwrite_c.h
+@@ -120,6 +120,7 @@ typedef enum DWRITE_FONT_STYLE {
+ } DWRITE_FONT_STYLE;
+ 
+ typedef enum DWRITE_FONT_WEIGHT {
++  DWRITE_FONT_WEIGHT_REGULAR       = 400,
+   DWRITE_FONT_WEIGHT_MEDIUM        = 500,
+   /* rest dropped */
+ } DWRITE_FONT_WEIGHT;

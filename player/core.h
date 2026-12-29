@@ -354,6 +354,7 @@ typedef struct MPContext {
     struct mp_aframe *ao_filter_fmt; // for weak gapless audio check
     struct ao_chain *ao_chain;
     int audio_output_retry_tid;
+    bool ao_reload_deferred;
 
     struct vo_chain *vo_chain;
 

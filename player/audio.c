@@ -290,6 +290,7 @@ static void ao_chain_uninit(struct ao_chain *ao_c)
 
 void uninit_audio_chain(struct MPContext *mpctx)
 {
+    mpctx->ao_reload_deferred = false;
     if (mpctx->ao_chain) {
         // Detach the whisper aframe observer from the dying decoder before
         // ao_chain_uninit() free()s it. This blocks until any in-flight
@@ -713,6 +714,9 @@ static void ao_process(struct mp_filter *f)
     if (ao_c->out_eof)
         return;
 
+    if (mpctx->ao_reload_deferred)
+        return;
+
     if (!ao_c->queue_filter) {
         // This will eventually lead to the creation of the AO + queue, due
         // to how f_output_chain and AO management works.
@@ -841,6 +845,63 @@ static void ao_process(struct mp_filter *f)
     }
 }
 
+static bool should_defer_paused_ao_reload(struct MPContext *mpctx)
+{
+    return mpctx->opts->pause &&
+           mpctx->paused &&
+           mpctx->restart_complete &&
+           !mpctx->stop_play &&
+           !mpctx->step_frames &&
+           mpctx->ao_chain &&
+           !mpctx->ao_chain->out_eof &&
+           mpctx->audio_status < STATUS_DRAINING &&
+           !mpctx->encode_lavc_ctx;
+}
+
+static void finish_draining_ao_reload(struct MPContext *mpctx)
+{
+    MP_VERBOSE(mpctx, "Audio output invalidated while draining; marking audio EOF.\n");
+    ao_reset(mpctx->ao);
+    uninit_audio_out(mpctx);
+    mpctx->ao_reload_deferred = false;
+    if (mpctx->ao_chain) {
+        mp_output_chain_reset_harder(mpctx->ao_chain->filter);
+        mpctx->ao_chain->out_eof = true;
+    }
+    mpctx->audio_status = STATUS_EOF;
+    mp_wakeup_core(mpctx);
+}
+
+static void defer_audio_output_reload(struct MPContext *mpctx)
+{
+    MP_VERBOSE(mpctx, "Deferring audio output reload while paused.\n");
+    ao_reset(mpctx->ao);
+    uninit_audio_out(mpctx);
+    mpctx->ao_reload_deferred = true;
+
+    struct ao_chain *ao_c = mpctx->ao_chain;
+    if (ao_c) {
+        reset_audio_state(mpctx);
+        mp_output_chain_reset_harder(ao_c->filter);
+    }
+
+    // Whether we can use spdif might have changed. Reset spdif_failed so
+    // the deferred re-open tries passthrough again cleanly.
+    if (ao_c && ao_c->track) {
+        struct mp_decoder_wrapper *dec = ao_c->track->dec;
+        if (dec && ao_c->spdif_failed) {
+            ao_c->spdif_passthrough = true;
+            ao_c->spdif_failed = false;
+            mp_decoder_wrapper_set_spdif_flag(dec, true);
+            if (!mp_decoder_wrapper_reinit(dec)) {
+                MP_ERR(mpctx, "Error reinitializing audio.\n");
+                mpctx->ao_reload_deferred = false;
+                error_on_track(mpctx, ao_c->track);
+            }
+        }
+    }
+}
+
 void reload_audio_output(struct MPContext *mpctx)
 {
     int retry_tid = mpctx->audio_output_retry_tid;
@@ -858,8 +919,23 @@ void reload_audio_output(struct MPContext *mpctx)
         return;
     }
 
+    if (mpctx->ao_reload_deferred) {
+        mpctx->ao_reload_deferred = false;
+        if (mpctx->ao_chain)
+            mp_filter_wakeup(mpctx->ao_chain->ao_filter);
+        mp_wakeup_core(mpctx);
+        return;
+    }
+
     if (!mpctx->ao)
         return;
+
+    if (mpctx->ao_chain &&
+        (mpctx->ao_chain->out_eof || mpctx->audio_status >= STATUS_DRAINING))
+    {
+        finish_draining_ao_reload(mpctx);
+        return;
+    }
 
     ao_reset(mpctx->ao);
     uninit_audio_out(mpctx);
@@ -978,14 +1054,31 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
 
-    if (mpctx->ao && ao_query_and_reset_events(mpctx->ao, AO_EVENT_RELOAD))
-        reload_audio_output(mpctx);
+    if (mpctx->ao && ao_query_and_reset_events(mpctx->ao, AO_EVENT_RELOAD)) {
+        if (mpctx->ao_chain &&
+            (mpctx->ao_chain->out_eof || mpctx->audio_status >= STATUS_DRAINING))
+        {
+            finish_draining_ao_reload(mpctx);
+        } else if (should_defer_paused_ao_reload(mpctx)) {
+            defer_audio_output_reload(mpctx);
+        } else {
+            reload_audio_output(mpctx);
+        }
+    }
 
     update_throttle(mpctx);
 
     struct ao_chain *ao_c = mpctx->ao_chain;
     if (!ao_c)
         return;
+
+    if (mpctx->ao_reload_deferred) {
+        if (should_defer_paused_ao_reload(mpctx))
+            return;
+        mpctx->ao_reload_deferred = false;
+        mp_filter_wakeup(ao_c->ao_filter);
+        mp_wakeup_core(mpctx);
+    }
 
     if (ao_c->filter->failed_output_conversion) {
         error_on_track(mpctx, ao_c->track);

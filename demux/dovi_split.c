@@ -204,9 +204,11 @@ struct demux_packet *mp_dovi_split_dispatch(struct mp_dovi_split *s,
                 demux_set_stream_absent(s->demuxer, s->el, false);
             s->el_observed = true;
         }
-        // Mirror the BL packet's timing so the pairing filter can match by PTS.
+        // Mirror the BL packet's timing and byte position so PTS-based pairing
+        // and demuxer cache seek/join/refresh invariants remain intact.
         dp->pts = bl_dp->pts;
         dp->dts = bl_dp->dts;
+        dp->pos = bl_dp->pos;
         dp->duration = bl_dp->duration;
         dp->keyframe = bl_dp->keyframe;
         dp->stream = s->el->index;

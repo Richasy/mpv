@@ -194,6 +194,7 @@ static void kill_demuxers_reentrant(struct MPContext *mpctx,
 static void uninit_demuxer(struct MPContext *mpctx)
 {
     mpctx->audio_output_retry_tid = 0;
+    mpctx->ao_reload_deferred = false;
     mpctx->thumbnail_generation++;
     for (int t = 0; t < STREAM_TYPE_COUNT; t++) {
         for (int r = 0; r < num_ptracks[t]; r++)

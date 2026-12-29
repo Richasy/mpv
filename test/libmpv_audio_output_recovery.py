@@ -114,14 +114,58 @@ def run_case(library, media, root, case):
     print(f"PASS audio-output-recovery {case}", flush=True)
 
 
+def run_draining_case(library, media, root):
+    output = root / "draining.wav"
+    player = Mpv(library)
+    try:
+        player.command("set", "ao-pcm-file", str(output))
+        player.command("set", "ao", "pcm")
+        player.command("set", "gapless-audio", "no")
+        player.command("set", "keep-open", "yes")
+        player.command("set", "aid", "1")
+        player.load(str(media), wait_for_cache=False)
+        wait_for(player, lambda: player.property("current-ao") == "pcm")
+        player.command("seek", "19.5", "absolute+exact")
+        wait_for(player, lambda: (player.property("time-pos") or 0) >= 19.3)
+        player.command("set", "pause", "no")
+        draining = False
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            log = player.event(0.05).get("log", "")
+            if "audio draining" in log:
+                draining = True
+                break
+        assert draining, "Audio chain did not enter STATUS_DRAINING before EOF"
+        player.command("set", "pause", "yes")
+        wait_for(player, lambda: player.property("pause"))
+        player.command("ao-reload")
+        player.command("set", "pause", "no")
+        wait_for(player, lambda: bool(player.property("eof-reached")))
+
+        # Replay from the start with the same audio format: the audio converter must
+        # have been invalidated so AO renegotiation succeeds and playback progresses.
+        player.command("seek", "0", "absolute+exact")
+        player.command("set", "pause", "no")
+        wait_for(player, lambda: player.property("current-ao") == "pcm"
+                 and not player.property("eof-reached")
+                 and (player.property("time-pos") or 0) >= 0.4)
+        assert_clean_eof(player)
+    finally:
+        player.close()
+    print("PASS audio-output-recovery draining", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("library")
     parser.add_argument("--ffmpeg", default="ffmpeg")
-    parser.add_argument("--case", choices=("retry", "manual", "off", "switch", "stop"))
+    parser.add_argument("--case", choices=("retry", "manual", "off", "switch", "stop", "draining"))
     parser.add_argument("--media", type=Path)
     parser.add_argument("--root", type=Path)
     args = parser.parse_args()
+    if args.case == "draining":
+        run_draining_case(args.library, args.media, args.root)
+        return
     if args.case:
         run_case(args.library, args.media, args.root, args.case)
         return
@@ -140,7 +184,7 @@ def main():
              "-t", "20", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(media)],
             check=True, timeout=30, capture_output=True,
         )
-        for case in ("retry", "manual", "off", "switch", "stop"):
+        for case in ("retry", "manual", "off", "switch", "stop", "draining"):
             case_root = root / case
             case_root.mkdir()
             subprocess.run(

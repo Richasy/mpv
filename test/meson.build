@@ -80,6 +80,20 @@ decoder_stall = executable(
 )
 test('decoder-stall', decoder_stall)
 
+dovi_split_objects = libmpv.extract_objects(
+    'demux/dovi_split.c',
+    'demux/packet.c',
+    'demux/packet_pool.c',
+)
+dovi_split = executable(
+    'dovi-split', 'dovi_split.c',
+    objects: dovi_split_objects,
+    include_directories: incdir,
+    dependencies: [libavcodec, libavutil],
+    link_with: test_utils,
+)
+test('dovi-split', dovi_split)
+
 chmap_files = [
     'audio/chmap_avchannel.c',
     'audio/chmap_sel.c',

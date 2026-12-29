@@ -207,6 +207,8 @@ typedef struct mkv_demuxer {
     uint64_t first_cluster;
     uint64_t cluster_start;
     uint64_t cluster_end;
+    bool has_error_resume_pos;
+    int64_t error_resume_pos;
 
     mkv_index_t *indexes;
     size_t num_indexes;
@@ -2842,6 +2844,7 @@ static void mkv_seek_reset(demuxer_t *demuxer)
     mkv_d->num_packets = 0;
 
     mkv_d->skip_to_timecode = INT64_MIN;
+    mkv_d->has_error_resume_pos = false;
 }
 
 // Copied from libavformat/matroskadec.c (FFmpeg 310f9dd / 2013-05-30)
@@ -3323,17 +3326,42 @@ error:
     return -1;
 }
 
+static int mkv_abort_on_stream_error(mkv_demuxer_t *mkv_d, stream_t *s,
+                                     int64_t resume_pos, bool recovering)
+{
+    if (resume_pos >= 0) {
+        mkv_d->has_error_resume_pos = true;
+        mkv_d->error_resume_pos = resume_pos;
+    }
+    if (recovering && s->seek_recovery_pending)
+        s->seek_recovery_pending = false;
+    return -1;
+}
+
 static int read_next_block_into_queue(demuxer_t *demuxer)
 {
     mkv_demuxer_t *mkv_d = (mkv_demuxer_t *) demuxer->priv;
     stream_t *s = demuxer->stream;
     struct block_info block = {0};
-    if (s->error)
+    bool recovering = s->seek_recovery_pending;
+    if (s->error && !recovering)
         return -1;
+    if (recovering && mkv_d->has_error_resume_pos) {
+        // Rewind to the exact EBML element boundary that failed mid-read so
+        // in-place stream recovery resumes cleanly without losing the cluster.
+        if (!stream_seek(s, mkv_d->error_resume_pos)) {
+            if (s->seek_recovery_pending)
+                s->seek_recovery_pending = false;
+            return -1;
+        }
+        mkv_d->has_error_resume_pos = false;
+    }
 
     while (1) {
+        int64_t element_pos = -1;
         while (stream_tell(s) < mkv_d->cluster_end) {
             int64_t start_filepos = stream_tell(s);
+            element_pos = start_filepos;
             switch (ebml_read_id(s)) {
             case MATROSKA_ID_TIMECODE: {
                 uint64_t num;
@@ -3384,20 +3412,26 @@ static int read_next_block_into_queue(demuxer_t *demuxer)
                 break;
             }
         }
+        element_pos = -1;
 
     find_next_cluster:
         // Resynchronization is for malformed media, not a failed transport.
         // Retrying parser reads here would discard the exhausted I/O budget.
         if (s->error)
-            return -1;
+            return mkv_abort_on_stream_error(mkv_d, s, element_pos, recovering);
         mkv_d->cluster_end = 0;
         for (;;) {
             mkv_d->cluster_start = stream_tell(s);
             uint32_t id = ebml_read_id(s);
             if (id == MATROSKA_ID_CLUSTER)
                 break;
-            if (s->eof)
+            if (s->eof || s->error) {
+                if (s->error)
+                    return mkv_abort_on_stream_error(mkv_d, s, mkv_d->cluster_start, recovering);
+                if (recovering && s->seek_recovery_pending)
+                    s->seek_recovery_pending = false;
                 return -1;
+            }
             if (demux_cancel_test(demuxer))
                 return -1;
             if (id == EBML_ID_EBML && stream_tell(s) >= mkv_d->segment_end) {
@@ -3410,12 +3444,20 @@ static int read_next_block_into_queue(demuxer_t *demuxer)
             if ((!ebml_is_mkv_level1_id(id) && id != EBML_ID_VOID) ||
                 ebml_read_skip(demuxer->log, -1, s) != 0)
             {
+                if (s->error)
+                    return mkv_abort_on_stream_error(mkv_d, s, mkv_d->cluster_start, recovering);
                 stream_seek(s, mkv_d->cluster_start);
                 ebml_resync_cluster(demuxer->log, s);
+                if (s->error)
+                    return mkv_abort_on_stream_error(mkv_d, s, mkv_d->cluster_start, recovering);
             }
         }
     next_cluster:
         mkv_d->cluster_end = ebml_read_length(s);
+        if (s->error) {
+            mkv_d->cluster_end = 0;
+            return mkv_abort_on_stream_error(mkv_d, s, mkv_d->cluster_start, recovering);
+        }
         // mkv files for "streaming" can have this legally
         if (mkv_d->cluster_end != EBML_UINT_INVALID)
             mkv_d->cluster_end += stream_tell(s);
@@ -3423,6 +3465,7 @@ static int read_next_block_into_queue(demuxer_t *demuxer)
     MP_ASSERT_UNREACHABLE();
 
 add_block:
+    mkv_d->has_error_resume_pos = false;
     index_block(demuxer, &block);
     MP_TARRAY_APPEND(mkv_d, mkv_d->blocks, mkv_d->num_blocks, block);
     return 1;

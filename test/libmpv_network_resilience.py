@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,8 @@ CASES = (
     ("curl", "curl-continuation-header-stall-recovery"),
     ("curl", "curl-backpressure-resets-retry-deadline"),
     ("curl", "curl-paused-no-false-stall"),
+    ("curl", "mkv-paused-network-changed-revival"),
+    ("lavf", "mkv-paused-network-changed-revival"),
 )
 
 
@@ -59,6 +62,93 @@ def make_pcm_media(num_samples=480000):
     if sys.byteorder != "little":
         samples.byteswap()
     return samples.tobytes()
+
+
+def _ebml_size(n):
+    if n < 0x7F:
+        return bytes([0x80 | n])
+    if n < 0x3FFF:
+        return struct.pack(">H", 0x4000 | n)
+    if n < 0x1FFFFF:
+        return bytes([0x20 | (n >> 16), (n >> 8) & 0xFF, n & 0xFF])
+    return struct.pack(">I", 0x10000000 | n)
+
+
+def _ebml_elem(elem_id, payload):
+    return elem_id + _ebml_size(len(payload)) + payload
+
+
+def _ebml_uint(elem_id, val):
+    length = max(1, (val.bit_length() + 7) // 8)
+    return _ebml_elem(elem_id, val.to_bytes(length, "big"))
+
+
+def _ebml_float(elem_id, val):
+    return _ebml_elem(elem_id, struct.pack(">d", val))
+
+
+def make_pcm_mkv(pcm_bytes, sample_rate=8000):
+    """Build a valid multi-cluster Matroska stream containing A_PCM/INT/LIT
+    audio and return (mkv_bytes, mid_block_stall_offset)."""
+    bytes_per_sec = sample_rate * 2
+    duration_ms = len(pcm_bytes) * 1000.0 / bytes_per_sec
+    ebml_header = _ebml_elem(
+        b"\x1a\x45\xdf\xa3",
+        _ebml_elem(b"\x42\x82", b"matroska")
+        + _ebml_uint(b"\x42\x87", 2)
+        + _ebml_uint(b"\x42\x85", 2),
+    )
+    info = _ebml_elem(
+        b"\x15\x49\xa9\x66",
+        _ebml_uint(b"\x2a\xd7\xb1", 1_000_000)
+        + _ebml_float(b"\x44\x89", duration_ms),
+    )
+    audio = _ebml_elem(
+        b"\xe1",
+        _ebml_float(b"\xb5", float(sample_rate))
+        + _ebml_uint(b"\x9f", 1)
+        + _ebml_uint(b"\x62\x64", 16),
+    )
+    track_entry = _ebml_elem(
+        b"\xae",
+        _ebml_uint(b"\xd7", 1)
+        + _ebml_uint(b"\x73\xc5", 1)
+        + _ebml_uint(b"\x83", 2)
+        + _ebml_elem(b"\x86", b"A_PCM/INT/LIT")
+        + audio,
+    )
+    tracks = _ebml_elem(b"\x16\x54\xae\x6b", track_entry)
+
+    block_ms = 250
+    block_bytes = bytes_per_sec * block_ms // 1000  # 4000 bytes
+    blocks_per_cluster = 8  # 2s per cluster
+    clusters = bytearray()
+    stall_rel = None
+    off = 0
+    cluster_idx = 0
+    while off < len(pcm_bytes):
+        cluster_ms = cluster_idx * blocks_per_cluster * block_ms
+        body = bytearray(_ebml_uint(b"\xe7", cluster_ms))
+        for k in range(blocks_per_cluster):
+            if off >= len(pcm_bytes):
+                break
+            chunk = pcm_bytes[off:off + block_bytes]
+            off += len(chunk)
+            sb_payload = b"\x81" + struct.pack(">h", k * block_ms) + b"\x80" + chunk
+            sb = _ebml_elem(b"\xa3", sb_payload)
+            if cluster_idx == 4 and k == 2:
+                # Point strictly inside SimpleBlock payload (mid-block failure).
+                cluster_prefix_len = 4 + len(_ebml_size(len(body) + len(sb) * (blocks_per_cluster - k)))
+                stall_rel = len(clusters) + cluster_prefix_len + len(body) + len(sb) // 2
+            body.extend(sb)
+        clusters.extend(_ebml_elem(b"\x1f\x43\xb6\x75", bytes(body)))
+        cluster_idx += 1
+
+    seg_body = info + tracks + bytes(clusters)
+    seg_header = b"\x18\x53\x80\x67" + _ebml_size(len(seg_body))
+    mkv = ebml_header + seg_header + seg_body
+    stall_offset = len(ebml_header) + len(seg_header) + len(info) + len(tracks) + stall_rel
+    return mkv, stall_offset
 
 
 class BadTlsServer:
@@ -114,7 +204,12 @@ class ResilienceServer(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), ResilienceHandler)
         self.mode = mode
         self.bad_tls_port = bad_tls_port
-        self.media = make_pcm_media(480000)  # 30s at 8000Hz mono s16le (960,000 bytes)
+        self.pcm = make_pcm_media(480000)  # 30s at 8000Hz mono s16le (960,000 bytes)
+        if mode == "mkv-paused-network-changed-revival":
+            self.media, self.stall_offset = make_pcm_mkv(self.pcm)
+        else:
+            self.media = self.pcm
+            self.stall_offset = 0
         self.lock = threading.Lock()
         self.origin_hits = 0
         self.cdn_hits = 0
@@ -281,6 +376,23 @@ class ResilienceHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
+        if self.path == "/mkv-stall-paused" and not srv.allow_recovery.is_set():
+            # Deliver bytes strictly up to mid-SimpleBlock stall_offset, then
+            # hang until recovery is enabled so paused readahead exhausts its
+            # timeout budget mid-block.
+            if start < srv.stall_offset:
+                pos = min(end + 1, srv.stall_offset)
+                self.wfile.write(media[start:pos])
+                self.wfile.flush()
+            deadline = time.monotonic() + 25.0
+            try:
+                while not srv.stop_stalls.is_set() and time.monotonic() < deadline:
+                    srv.stop_stalls.wait(0.1)
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                pass
+            self.close_connection = True
+            return
+
         payload = media[start:end + 1]
         self.wfile.write(payload)
         self.wfile.flush()
@@ -436,6 +548,28 @@ def run_case(library, backend, mode):
                     "curl-stall-min-speed": "4096",
                     "pause": "yes",
                 })
+            elif mode == "mkv-paused-network-changed-revival":
+                options.pop("demuxer", None)
+                options.pop("demuxer-rawaudio-rate", None)
+                options.pop("demuxer-rawaudio-channels", None)
+                options.pop("demuxer-rawaudio-format", None)
+                options.update({
+                    "ao": "pcm",
+                    "ao-pcm-file": pcm_path,
+                    "ao-pcm-waveheader": "no",
+                    "audio-samplerate": "8000",
+                    "audio-channels": "mono",
+                    "audio-format": "s16",
+                    "cache": "yes",
+                    "demuxer-readahead-secs": "40",
+                    "demuxer-max-bytes": "4MiB",
+                    "demuxer-max-back-bytes": "4MiB",
+                    "network-timeout": "2",
+                    "curl-stall-timeout": "1.5",
+                    "curl-stall-min-speed": "4096",
+                    "curl-max-retries": "0",
+                    "pause": "yes",
+                })
 
             client = create_client(stack, mpv, options)
             log_level = b"trace" if mode == "curl-backpressure-resets-retry-deadline" else b"v"
@@ -468,6 +602,7 @@ def run_case(library, backend, mode):
                 "curl-continuation-header-stall-recovery": "/stall-cont-headers",
                 "curl-backpressure-resets-retry-deadline": "/stall-backpressure-twice",
                 "curl-paused-no-false-stall": "/media",
+                "mkv-paused-network-changed-revival": "/mkv-stall-paused",
             }.get(mode, "/origin")
             started_at = time.monotonic()
             run_command(mpv, client, "loadfile",
@@ -619,6 +754,62 @@ def run_case(library, backend, mode):
                 if pcm != server.media:
                     raise RuntimeError(
                         f"Paused-then-resumed PCM mismatch: got {len(pcm)} expected {len(server.media)}")
+
+            elif mode == "mkv-paused-network-changed-revival":
+                ok = pump(
+                    20,
+                    lambda: (
+                        loaded[0]
+                        and get_cache_state(mpv, client).get("stream-error") is True
+                        and get_cache_state(mpv, client).get("network-recovery-state") == "exhausted"
+                    ),
+                )
+                before = get_cache_state(mpv, client)
+                if not ok:
+                    raise RuntimeError(
+                        f"{backend}/{mode} never reached paused exhausted state: state={before}\n"
+                        + "\n".join(lines[-30:]))
+                before_ranges = before.get("seekable-ranges") or []
+                if not before_ranges or before_ranges[0]["start"] > 0.25 or before_ranges[-1]["end"] < 7.0:
+                    raise RuntimeError(
+                        f"{backend}/{mode} expected cached range before recovery, got {before_ranges}")
+                before_end = before_ranges[-1]["end"]
+
+                # Restore server, trigger in-place stream-network-changed, and
+                # resume playback. Existing cache must stay intact and playback
+                # must decode the entire 30s MKV without dropping the mid-block
+                # cluster.
+                server.allow_recovery.set()
+                server.stop_stalls.set()
+                run_command(mpv, client, "stream-network-changed")
+                ok = pump(
+                    10,
+                    lambda: (
+                        get_cache_state(mpv, client).get("stream-error") is False
+                        and get_cache_state(mpv, client).get("network-recovery-state") == "healthy"
+                        and (get_cache_state(mpv, client).get("cache-end") or 0) > before_end + 10.0
+                    ),
+                )
+                after = get_cache_state(mpv, client)
+                if not ok:
+                    raise RuntimeError(
+                        f"{backend}/{mode} failed to revive in-place on stream-network-changed: state={after}\n"
+                        + "\n".join(lines[-30:]))
+                after_ranges = after.get("seekable-ranges") or []
+                if not after_ranges or after_ranges[0]["start"] > 0.25:
+                    raise RuntimeError(
+                        f"{backend}/{mode} lost cached prefix after revival: before={before_ranges} after={after_ranges}")
+                run_command(mpv, client, "set", "pause", "no")
+                ok = pump(12, lambda: bool(ends))
+                if not ok or ends[-1][0] != EOF:
+                    raise RuntimeError(
+                        f"{backend}/{mode} did not reach clean EOF after revival: ends={ends}\n"
+                        + "\n".join(lines[-30:]))
+                pcm = Path(pcm_path).read_bytes()
+                if pcm != server.pcm:
+                    raise RuntimeError(
+                        f"{backend}/{mode} PCM mismatch after mid-block revival: "
+                        f"got {len(pcm)} expected {len(server.pcm)}")
 
             run_command(mpv, client, "stop")
             print(json.dumps({

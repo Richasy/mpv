@@ -1298,12 +1298,18 @@ static bool stream_seek_unbuffered(stream_t *s, int64_t newpos)
 {
     // A broken backend (failed in-place reopen) must not be touched: its
     // transport may be torn down (e.g. stream_lavf priv == NULL) or detached
-    // from the logical position. Refuse the seek; the stream needs reopening
-    // from scratch.
-    if (s->broken) {
+    // from the logical position. When seek_recovery_pending is armed (e.g. by
+    // stream-network-changed), consume it here even if the backend was not yet
+    // marked broken so the seek reopens cleanly at newpos instead of probing a
+    // stale or timed-out transport first.
+    if (s->broken || s->seek_recovery_pending) {
         if (!s->seek_recovery_pending || !s->reconnect ||
             mp_cancel_test(s->cancel))
             return false;
+        if (newpos != s->pos && !s->seekable) {
+            MP_ERR(s, "Cannot seek in this stream\n");
+            return false;
+        }
         s->seek_recovery_pending = false;
         if (stream_try_reconnect(s, newpos) != STREAM_OK)
             return false;

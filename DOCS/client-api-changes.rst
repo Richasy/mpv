@@ -33,6 +33,7 @@ API changes
 ::
 
  --- mpv 0.43.0 ---
+ 2.13   - remove MPV_RENDER_PARAM_AMBIENT_LIGHT (upstream API 2.8).
  2.12   - add MPV_RENDER_PARAM_RENDERER to select the renderer
         - use the gpu-next renderer by default (upstream API 2.7).
  --- mpv 0.42.0 ---

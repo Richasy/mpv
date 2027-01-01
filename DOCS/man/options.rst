@@ -5604,7 +5604,7 @@ libavfilter, within the system audio API resampler, or any other places).
 
 ``--audio-resample-filter-size=<length>``
     Length of the filter with respect to the lower sampling rate. (default:
-    16)
+    32)
 
 ``--audio-resample-phase-shift=<count>``
     Log2 of the number of polyphase entries. (..., 10->1024, 11->2048,
@@ -5615,7 +5615,7 @@ libavfilter, within the system audio API resampler, or any other places).
 
 ``--audio-resample-linear=<yes|no>``
     If set then filters will be linearly interpolated between polyphase
-    entries. (default: no)
+    entries. (default: yes)
 
 ``--audio-normalize-downmix=<yes|no>``
     Enable/disable normalization if surround audio is downmixed to stereo
@@ -7827,14 +7827,6 @@ them.
     Set an additional raw gamma factor (default: 1.0). If gamma is adjusted in
     other ways (like with the ``--gamma`` option or key bindings and the
     ``gamma`` property), the value is multiplied with the other gamma value.
-
-``--gamma-auto``
-    Automatically corrects the gamma value depending on ambient lighting
-    conditions (adding a gamma boost for bright rooms).
-
-    This option is deprecated and may be removed in the future.
-
-    NOTE: Only implemented on macOS and ``--vo=gpu``.
 
 ``--image-lut=<file>``
     Specifies a custom LUT file (in Adobe .cube format) to apply to the colors

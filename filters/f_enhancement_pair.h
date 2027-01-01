@@ -17,12 +17,20 @@
 
 #pragma once
 
+#include <stdbool.h>
+
 #include "filter.h"
 
+struct mp_image;
 struct sh_stream;
 
 // Maximum number of decoded frames the pairing filter retains while matching.
 #define MP_ENHANCEMENT_PAIR_QUEUE_MAX 8
+
+// Returns whether `el` has valid Dolby Vision Profile 7 FEL display geometry
+// relative to `bl` (isotropic 1:1 or 1:2 within 2px odd-half rounding).
+bool mp_enhancement_layer_compatible(const struct mp_image *bl,
+                                     const struct mp_image *el);
 
 // Enhancement-layer pairing filter.
 //

@@ -6,7 +6,7 @@ if(DEFINED ENV{LIBPLACEBO_REPO} AND NOT "$ENV{LIBPLACEBO_REPO}" STREQUAL "")
     set(libplacebo_git_repo "$ENV{LIBPLACEBO_REPO}")
 endif()
 
-set(libplacebo_git_tag "edb10622de384b7dc899e51ad404942794914812")
+set(libplacebo_git_tag "7b50a77036d1515bc08d1c8cc5c97c244dee18af")
 if(DEFINED ENV{LIBPLACEBO_COMMIT} AND NOT "$ENV{LIBPLACEBO_COMMIT}" STREQUAL "")
     set(libplacebo_git_tag "$ENV{LIBPLACEBO_COMMIT}")
 endif()

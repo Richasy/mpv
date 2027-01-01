@@ -15,6 +15,8 @@
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <stdlib.h>
+
 #include <libavutil/buffer.h>
 
 #include "common/common.h"
@@ -44,7 +46,29 @@ struct priv {
     bool bl_eof;
     bool el_eof;
     bool el_seen;
+    bool geom_warned;
 };
+
+bool mp_enhancement_layer_compatible(const struct mp_image *bl,
+                                     const struct mp_image *el)
+{
+    if (!bl || !el || bl->w <= 0 || bl->h <= 0 || el->w <= 0 || el->h <= 0)
+        return false;
+
+    // Dolby Vision Profile 7 FEL requires EL display dimensions to match BL at
+    // isotropic 1:1 (full) or 1:2 (quarter) scale. Allow up to 2px rounding
+    // when both layers were proportionally cropped on an odd half (e.g.
+    // 3840x1506 BL + 1920x754 EL). Use decoded display dimensions (w/h) rather
+    // than params.crop so container/user PixelCrop on an uncropped 4K+1080p
+    // stream stays compatible while cropped-BL + uncropped-EL streams (e.g.
+    // 3840x1506 BL + 1920x1080 EL) are rejected.
+    if (el->w == bl->w && el->h == bl->h)
+        return true;
+    if (llabs((long long)bl->w - (long long)el->w * 2) <= 2 &&
+        llabs((long long)bl->h - (long long)el->h * 2) <= 2)
+        return true;
+    return false;
+}
 
 static int pts_cmp(double a, double b)
 {
@@ -154,7 +178,16 @@ static void pair_process(struct mp_filter *f)
             inherit_dovi_from_el(bl, el);
             if (bl->params.no_enhancement_layer) {
                 talloc_free(el);
+            } else if (!mp_enhancement_layer_compatible(bl, el)) {
+                if (!p->geom_warned) {
+                    MP_WARN(f, "Dolby Vision EL (%dx%d) does not match BL (%dx%d); "
+                            "disabling enhancement layer and rendering base layer only.\n",
+                            el->w, el->h, bl->w, bl->h);
+                    p->geom_warned = true;
+                }
+                talloc_free(el);
             } else {
+                p->geom_warned = false;
                 bl->enhancement_layer = el;
             }
             mp_pin_in_write(out, MAKE_FRAME(MP_FRAME_VIDEO, bl));
@@ -192,6 +225,7 @@ static void pair_reset(struct mp_filter *f)
     p->bl_eof = false;
     p->el_eof = false;
     p->el_seen = false;
+    p->geom_warned = false;
 }
 
 static void pair_destroy(struct mp_filter *f)

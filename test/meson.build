@@ -94,6 +94,25 @@ dovi_split = executable(
 )
 test('dovi-split', dovi_split)
 
+enhancement_pair_objects = libmpv.extract_objects(
+    'filters/f_enhancement_pair.c',
+    'filters/filter.c',
+    'filters/frame.c',
+    'demux/packet.c',
+    'demux/packet_pool.c',
+    'audio/aframe.c',
+    'audio/chmap_avchannel.c',
+    'audio/fmt-conversion.c',
+)
+enhancement_pair = executable(
+    'enhancement-pair', 'enhancement_pair.c',
+    objects: enhancement_pair_objects,
+    include_directories: incdir,
+    dependencies: [libavcodec, libavutil, libplacebo],
+    link_with: [img_utils, test_utils],
+)
+test('enhancement-pair', enhancement_pair)
+
 chmap_files = [
     'audio/chmap_avchannel.c',
     'audio/chmap_sel.c',

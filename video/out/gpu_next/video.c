@@ -1119,6 +1119,7 @@ static bool map_frame(pl_gpu gpu, pl_tex *tex, const struct pl_source_frame *src
         fp->el_frame = (struct pl_frame) {
             .color = el_par.color,
             .repr  = el_par.repr,
+            .crop  = { 0, 0, el_par.w, el_par.h },
             .user_data = mpi, // BL mpi
         };
 

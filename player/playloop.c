@@ -39,6 +39,7 @@
 #include "demux/packet_pool.h"
 #include "filters/f_async_queue.h"
 #include "filters/f_decoder_wrapper.h"
+#include "filters/f_output_chain.h"
 #include "filters/filter_internal.h"
 #include "input/input.h"
 #include "misc/dispatch.h"
@@ -1021,6 +1022,16 @@ static void handle_vo_events(struct MPContext *mpctx)
         mp_notify(mpctx, MP_EVENT_AMBIENT_LIGHTING_CHANGED, NULL);
     if (events & VO_EVENT_PRESENTATION_DELAY)
         mp_notify(mpctx, MP_EVENT_PRESENTATION_DELAY, NULL);
+    if (events & VO_EVENT_HWDEC_FALLBACK) {
+        struct vo_chain *vo_c = mpctx->vo_chain;
+        if (vo_c && vo_c->track && vo_c->track->dec) {
+            if (mp_decoder_wrapper_control(vo_c->track->dec,
+                                           VDCTRL_FORCE_HWDEC_FALLBACK, NULL) == CONTROL_OK) {
+                mp_output_chain_reset_harder(vo_c->filter);
+                mp_wakeup_core(mpctx);
+            }
+        }
+    }
 }
 
 static void handle_sstep(struct MPContext *mpctx)
@@ -1185,8 +1196,13 @@ int handle_force_window(struct MPContext *mpctx, bool force)
         return 0;
 
     if (!mpctx->opts->force_vo) {
-        if (act && !mpctx->vo_chain)
+        if (act && !mpctx->vo_chain) {
+#if HAVE_ANDROID
+            if (mpctx->video_out && mpctx->video_out->android_keep_vo)
+                return 0;
+#endif
             uninit_video_out(mpctx);
+        }
         return 0;
     }
 

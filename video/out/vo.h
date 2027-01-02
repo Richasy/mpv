@@ -49,11 +49,13 @@ enum {
     // For VOCTRL_GET_HIDPI_SCALE changes.
     VO_EVENT_DPI                        = 1 << 6,
     VO_EVENT_FOCUS                      = 1 << 7,
+    // Persistent hwdec mapping failure in VO; request decoder fallback.
+    VO_EVENT_HWDEC_FALLBACK             = 1 << 8,
 
     // Set of events the player core may be interested in.
     VO_EVENTS_USER = VO_EVENT_RESIZE | VO_EVENT_WIN_STATE | VO_EVENT_DPI |
                      VO_EVENT_FOCUS | VO_EVENT_AMBIENT_LIGHTING_CHANGED |
-                     VO_EVENT_PRESENTATION_DELAY,
+                     VO_EVENT_PRESENTATION_DELAY | VO_EVENT_HWDEC_FALLBACK,
 };
 
 enum mp_voctrl {
@@ -76,6 +78,9 @@ enum mp_voctrl {
 
     /* private to vo_gpu */
     VOCTRL_LOAD_HWDEC_API,
+
+    /* Android in-place surface suspend/reattach (androidvk) */
+    VOCTRL_ANDROID_UPDATE_SURFACE,
 
     // Only used internally in vo_libmpv
     VOCTRL_PREINIT,
@@ -522,6 +527,7 @@ struct vo {
     //     be accessed unsynchronized (read-only).
 
     int config_ok;      // Last config call was successful?
+    bool android_keep_vo; // Keep Android Vulkan VO warm across surface suspend/reattach
 
     // --- The following fields are synchronized by params_mutex, most of
     //     the params are set only in the vo_reconfig and safe to read

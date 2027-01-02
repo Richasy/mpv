@@ -8,6 +8,9 @@ void ra_vk_ctx_uninit(struct ra_ctx *ctx);
 bool ra_vk_ctx_init(struct ra_ctx *ctx, struct mpvk_ctx *vk,
                     struct ra_ctx_params params,
                     VkPresentModeKHR preferred_mode);
+void ra_vk_ctx_destroy_swapchain(struct ra_ctx *ctx);
+bool ra_vk_ctx_recreate_swapchain(struct ra_ctx *ctx,
+                                  VkPresentModeKHR preferred_mode);
 
 struct mppl_vulkan_params {
     VkInstance instance;

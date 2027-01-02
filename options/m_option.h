@@ -460,7 +460,8 @@ char *format_file_size(int64_t size);
 #define UPDATE_DEMUXER          (UINT64_C(1) << 18)  // invalidate --prefetch-playlist's data
 #define UPDATE_AD               (UINT64_C(1) << 19)  // reinit audio chain and decoder
 #define UPDATE_VD               (UINT64_C(1) << 20)  // reinit video chain and decoder
-#define UPDATE_OPT_LAST         (UINT64_C(1) << 20)
+#define UPDATE_WID              (UINT64_C(1) << 21)  // update window ID / Android surface
+#define UPDATE_OPT_LAST         (UINT64_C(1) << 21)
 
 // All bits between of UPDATE_ flags
 #define UPDATE_OPTS_MASK        ((UPDATE_OPT_LAST << 1) - 1)

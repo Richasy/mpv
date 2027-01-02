@@ -48,6 +48,8 @@ struct priv {
 static bool set_colorspace_hint(struct priv *p, struct pl_color_space *hint)
 {
     struct ra_swapchain *sw = p->ra_ctx->swapchain;
+    if (!p->sw)
+        return false;
 
     struct mp_image_params params = {
         .color = hint ? *hint : pl_color_space_srgb,
@@ -73,6 +75,11 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     struct ra_swapchain *sw = p->ra_ctx->swapchain;
     mp_frame_receipt_begin(&p->draw_receipt, frame->frame_id);
     p->pending_video_frame_id = 0;
+
+    if (!p->sw) {
+        mppl_video_skip_frame(p->renderer, frame);
+        return VO_FALSE;
+    }
 
     struct pl_color_space display_csp = {0};
     // TODO: Implement this for all backends
@@ -133,8 +140,9 @@ static void flip_page(struct vo *vo)
 
     bool video_submitted = false;
     if (p->frame_pending) {
-        if (!pl_swapchain_submit_frame(p->sw)) {
-            MP_ERR(vo, "Failed presenting frame!\n");
+        if (!p->sw || !pl_swapchain_submit_frame(p->sw)) {
+            if (p->sw)
+                MP_ERR(vo, "Failed presenting frame!\n");
         } else if (p->pending_video_frame_id) {
             video_submitted = true;
             vo_display_surface_prepare_frame(vo->extra.display_surface,
@@ -144,7 +152,8 @@ static void flip_page(struct vo *vo)
     }
     p->pending_video_frame_id = 0;
 
-    gpu_ctx_swap_buffers(p->context);
+    if (p->sw)
+        gpu_ctx_swap_buffers(p->context);
     bool presented = video_submitted && sw->fns->last_swap_succeeded &&
                      sw->fns->last_swap_succeeded(sw);
     mp_frame_receipt_report(&p->draw_receipt, p->draw_receipt.id,
@@ -213,8 +222,10 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
     if (!p->ra_ctx->fns->reconfig(p->ra_ctx))
         return -1;
 
-    if (params)
+    if (params) {
         mppl_video_config(p->renderer, params);
+        vo->android_keep_vo = false;
+    }
     resize(vo);
     mp_mutex_lock(&vo->params_mutex);
     vo->target_params = NULL;
@@ -300,6 +311,34 @@ static int control(struct vo *vo, uint32_t request, void *data)
     case VOCTRL_LOAD_HWDEC_API:
         mppl_video_load_hwdecs(p->renderer, vo->hwdec_devs, data);
         return true;
+
+    case VOCTRL_ANDROID_UPDATE_SURFACE: {
+        // Invalidate existing swapchain aliases and pending frame state BEFORE
+        // the backend tears down or replaces the underlying swapchain.
+        p->context->swapchain = NULL;
+        p->sw = NULL;
+        p->frame_pending = false;
+        p->pending_video_frame_id = 0;
+
+        int events = 0;
+        int r = p->ra_ctx->fns->control(p->ra_ctx, &events, request, data);
+        if (r != VO_NOTIMPL) {
+            if (r == VO_TRUE) {
+                gpu_ctx_create_swapchain(p->context, vo->opts->swapchain_depth);
+                p->sw = p->context->swapchain;
+            }
+            vo->android_keep_vo = (r == VO_TRUE);
+            if (p->sw && (events & VO_EVENT_RESIZE))
+                resize(vo);
+            if (p->sw && (events & VO_EVENT_EXPOSE) && vo->params)
+                vo->want_redraw = true;
+            vo_event(vo, events);
+        } else {
+            gpu_ctx_create_swapchain(p->context, vo->opts->swapchain_depth);
+            p->sw = p->context->swapchain;
+        }
+        return r;
+    }
     }
 
     int events = 0;

@@ -286,6 +286,10 @@ enum mp_imgfmt {
     IMGFMT_YAP8,
     IMGFMT_YAP16,
 
+    // Packed 1-plane YUV with Cr-Y-Cb channel order (Vulkan RGB_IDENTITY YCbCr).
+    IMGFMT_VYU8,
+    IMGFMT_VYU10,
+
     // Planar YUV/alpha formats. Sometimes useful for internal processing. There
     // should be one for each subsampling factor, with and without alpha, gray.
     IMGFMT_YAPF, // Note: non-alpha version exists in ffmpeg

@@ -25,6 +25,10 @@
 
 #include "context.h"
 
+#if HAVE_ANDROID
+#include <vulkan/vulkan_android.h>
+#endif
+
 struct vulkan_opts {
     char *device; // force a specific GPU
     int swap_mode;
@@ -236,6 +240,11 @@ bool mppl_create_vulkan(struct mpvk_ctx *vk, struct vulkan_opts *opts,
 #if defined(VK_KHR_internally_synchronized_queues) && PL_API_VER >= 365 && \
     LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(60, 32, 100)
         VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME,
+#endif
+#if HAVE_ANDROID
+        VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+        VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
 #endif
     };
 
@@ -571,9 +580,52 @@ error:
     return false;
 }
 
+void ra_vk_ctx_destroy_swapchain(struct ra_ctx *ctx)
+{
+    if (!ctx || !ctx->swapchain)
+        return;
+
+    struct priv *p = ctx->swapchain->priv;
+    struct mpvk_ctx *vk = p->vk;
+
+    if (vk->gpu)
+        pl_gpu_finish(vk->gpu);
+    pl_swapchain_destroy(&vk->swapchain);
+}
+
+bool ra_vk_ctx_recreate_swapchain(struct ra_ctx *ctx,
+                                  VkPresentModeKHR preferred_mode)
+{
+    if (!ctx || !ctx->swapchain)
+        return false;
+
+    struct priv *p = ctx->swapchain->priv;
+    struct mpvk_ctx *vk = p->vk;
+    if (!vk->vulkan || !vk->surface)
+        return false;
+
+    struct pl_vulkan_swapchain_params pl_params = {
+        .surface = vk->surface,
+        .present_mode = preferred_mode,
+        .swapchain_depth = ctx->vo->opts->swapchain_depth,
+        .alpha_bits = ctx->opts.want_alpha ? 8 : 0,
+    };
+
+    if (p->opts->swap_mode >= 0) // user override
+        pl_params.present_mode = p->opts->swap_mode;
+
+    vk->swapchain = pl_vulkan_create_swapchain(vk->vulkan, &pl_params);
+    return vk->swapchain != NULL;
+}
+
 bool ra_vk_ctx_resize(struct ra_ctx *ctx, int width, int height)
 {
     struct priv *p = ctx->swapchain->priv;
+    if (!p->vk->swapchain) {
+        ctx->vo->dwidth = width;
+        ctx->vo->dheight = height;
+        return true;
+    }
 
     bool ok = pl_swapchain_resize(p->vk->swapchain, &width, &height);
     ctx->vo->dwidth = width;
@@ -610,6 +662,9 @@ static bool start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
     struct priv *p = sw->priv;
     struct pl_swapchain_frame frame;
 
+    if (!p->vk->swapchain)
+        return false;
+
     bool visible = true;
     if (p->params.check_visible)
         visible = p->params.check_visible(sw->ctx);
@@ -634,13 +689,16 @@ static bool start_frame(struct ra_swapchain *sw, struct ra_fbo *out_fbo)
 static bool submit_frame(struct ra_swapchain *sw, const struct vo_frame *frame)
 {
     struct priv *p = sw->priv;
+    if (!p->vk->swapchain)
+        return false;
     return pl_swapchain_submit_frame(p->vk->swapchain);
 }
 
 static void swap_buffers(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
-    pl_swapchain_swap_buffers(p->vk->swapchain);
+    if (p->vk->swapchain)
+        pl_swapchain_swap_buffers(p->vk->swapchain);
     if (p->params.swap_buffers)
         p->params.swap_buffers(sw->ctx);
 }

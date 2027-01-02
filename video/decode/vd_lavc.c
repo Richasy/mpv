@@ -1339,6 +1339,43 @@ static int decode_frame(struct mp_filter *vd)
         return ret;
     }
 
+#if HAVE_ANDROID
+    if (mpi->imgfmt == IMGFMT_MEDIACODEC && !mpi->params.hw_subfmt) {
+        bool is_10bit = avctx->bits_per_raw_sample > 8;
+        if (!is_10bit && avctx->sw_pix_fmt != AV_PIX_FMT_NONE) {
+            const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(avctx->sw_pix_fmt);
+            if (desc && desc->nb_components > 0 && desc->comp[0].depth > 8)
+                is_10bit = true;
+        }
+        if (!is_10bit) {
+            switch (avctx->codec_id) {
+            case AV_CODEC_ID_HEVC:
+                is_10bit = avctx->profile == AV_PROFILE_HEVC_MAIN_10 ||
+                           avctx->profile == AV_PROFILE_HEVC_REXT;
+                break;
+            case AV_CODEC_ID_H264:
+                is_10bit = avctx->profile == AV_PROFILE_H264_HIGH_10 ||
+                           avctx->profile == AV_PROFILE_H264_HIGH_10_INTRA;
+                break;
+            case AV_CODEC_ID_VP9:
+                is_10bit = avctx->profile == AV_PROFILE_VP9_2 ||
+                           avctx->profile == AV_PROFILE_VP9_3;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!is_10bit &&
+            (mpi->params.color.transfer == PL_COLOR_TRC_PQ ||
+             mpi->params.color.transfer == PL_COLOR_TRC_HLG ||
+             mpi->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION)) {
+            is_10bit = true;
+        }
+        mp_image_sethwfmt(mpi, IMGFMT_MEDIACODEC,
+                          is_10bit ? IMGFMT_P010 : IMGFMT_NV12);
+    }
+#endif
+
     if (mpi->imgfmt == IMGFMT_CUDA && !mpi->planes[0]) {
         MP_ERR(vd, "CUDA frame without data. This is a FFmpeg bug.\n");
         talloc_free(mpi);

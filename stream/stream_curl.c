@@ -2582,6 +2582,12 @@ static bool setup_curl(struct priv *p)
                    p->dash.http_proxy : "");
         SETOPT(CURLOPT_FRESH_CONNECT, 1L);
         SETOPT(CURLOPT_FORBID_REUSE, 1L);
+    } else if (p->scheme->proto == MP_CURL_PROTO_HTTP) {
+        bool is_https = strncasecmp(p->url, "https://", 8) == 0;
+        const char *redir_protos =
+            (is_https && !p->net_opts->tls_allow_http_downgrade) ? "https" : "https,http";
+        SETOPT(CURLOPT_PROTOCOLS_STR, "https,http");
+        SETOPT(CURLOPT_REDIR_PROTOCOLS_STR, redir_protos);
     }
     SETOPT(CURLOPT_HTTP_VERSION, (long)p->opts->http_version);
     if (info->features & CURL_VERSION_HSTS)
@@ -2613,12 +2619,15 @@ static bool setup_curl(struct priv *p)
     if (!p->dash_kind && p->net_opts->http_proxy)
         SETOPT(CURLOPT_PROXY, p->net_opts->http_proxy);
 
-    if (info->features & CURL_VERSION_SSL)
+    if (info->features & CURL_VERSION_SSL) {
+#if !defined(__ANDROID__)
         SETOPT(CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
+#endif
+    }
     bool tls_verify = p->dash_kind ? p->dash.tls_verify : p->net_opts->tls_verify;
     SETOPT(CURLOPT_SSL_VERIFYPEER, tls_verify ? 1L : 0L);
     SETOPT(CURLOPT_SSL_VERIFYHOST, tls_verify ? 2L : 0L);
-    if (p->net_opts->tls_ca_file) {
+    if (p->net_opts->tls_ca_file && p->net_opts->tls_ca_file[0]) {
         char *path = mp_get_user_path(p, p->global, p->net_opts->tls_ca_file);
         SETOPT(CURLOPT_CAINFO, path);
     }

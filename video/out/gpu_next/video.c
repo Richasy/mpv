@@ -102,12 +102,15 @@ struct hwdec_slot {
 struct mppl_video {
     struct mp_log *log;
     struct mpv_global *global;
+    struct vo *vo;
     struct stats_ctx *stats;
     struct osd_state *osd;
     struct ra_ctx *ra_ctx;
     struct ra_hwdec_ctx hwdec_ctx;
     struct hwdec_slot hwdec;
     struct hwdec_slot el_hwdec;
+    int hwdec_map_failures;
+    bool hwdec_fallback_requested;
     struct timer_pool *sw_upload_timer;
     struct mp_pass_perf sw_upload_perf;
 
@@ -744,7 +747,8 @@ static bool slot_reconfig(struct mppl_video *p, struct hwdec_slot *s,
                           const struct mp_image_params *par)
 {
     if (s->mapper) {
-        if (mp_image_params_static_equal(par, &s->mapper->src_params)) {
+        if (!s->mapper->needs_reinit &&
+            mp_image_params_static_equal(par, &s->mapper->src_params)) {
             s->mapper->src_params.repr.dovi = par->repr.dovi;
             s->mapper->dst_params.repr.dovi = par->repr.dovi;
             s->mapper->src_params.color.hdr = par->color.hdr;
@@ -861,13 +865,28 @@ static void slot_release(struct hwdec_slot *s)
     s->acquired = false;
 }
 
+static void request_hwdec_fallback(struct mppl_video *p)
+{
+    if (!p->vo || p->hwdec_fallback_requested)
+        return;
+    p->hwdec_fallback_requested = true;
+    MP_ERR(p, "Hardware decoding frame mapping failed persistently; requesting decoder fallback.\n");
+    vo_event(p->vo, VO_EVENT_HWDEC_FALLBACK);
+}
+
 static bool hwdec_acquire(pl_gpu gpu, struct pl_frame *frame)
 {
     struct mp_image *mpi = frame->user_data;
     struct frame_priv *fp = mpi->priv;
     struct mppl_video *p = fp->p;
-    return slot_reconfig(p, &p->hwdec, fp->hwdec, &mpi->params) &&
-           slot_acquire(p, &p->hwdec, mpi, mpi, frame);
+    bool ok = slot_reconfig(p, &p->hwdec, fp->hwdec, &mpi->params) &&
+              slot_acquire(p, &p->hwdec, mpi, mpi, frame);
+    if (ok) {
+        p->hwdec_map_failures = 0;
+    } else if (++p->hwdec_map_failures >= 3) {
+        request_hwdec_fallback(p);
+    }
+    return ok;
 }
 
 static void hwdec_release(pl_gpu gpu, struct pl_frame *frame)
@@ -1064,6 +1083,7 @@ static bool map_frame(pl_gpu gpu, pl_tex *tex, const struct pl_source_frame *src
         // `dst_params`. In practice, though, this should not matter unless the
         // image format changes mid-stream.
         if (!slot_reconfig(p, &p->hwdec, fp->hwdec, &mpi->params)) {
+            request_hwdec_fallback(p);
             talloc_free(mpi);
             return false;
         }
@@ -1957,6 +1977,8 @@ void mppl_video_resize(struct mppl_video *p, struct mp_rect src, struct mp_rect 
 void mppl_video_config(struct mppl_video *p, struct mp_image_params *params)
 {
     p->image_params = *params;
+    p->hwdec_map_failures = 0;
+    p->hwdec_fallback_requested = false;
 }
 
 // Takes over ownership of `icc`. Can be used to unload profile (icc.len == 0)
@@ -2278,6 +2300,7 @@ void mppl_video_reload_options(struct mppl_video *p)
 
 void mppl_video_configure_queue(struct mppl_video *p, struct vo *vo)
 {
+    p->vo = vo;
     // pl_queue also retains past frames for the symmetric mixing window,
     vo_set_queue_params(vo, 0, p->req_frames, 2 * p->req_frames - 1);
 }

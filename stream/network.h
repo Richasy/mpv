@@ -32,6 +32,7 @@ struct mp_network_opts {
     char *referrer;
     char **http_header_fields;
     bool tls_verify;
+    bool tls_allow_http_downgrade;
     char *tls_ca_file;
     char *tls_cert_file;
     char *tls_key_file;

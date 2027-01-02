@@ -9112,6 +9112,14 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
         mpctx->ipc_ctx = mp_init_ipc(mpctx->clients, mpctx->global);
     }
 
+    if ((flags & UPDATE_WID) && mpctx->video_out) {
+        if (vo_control(mpctx->video_out, VOCTRL_ANDROID_UPDATE_SURFACE, NULL) == VO_TRUE) {
+            mp_wakeup_core(mpctx);
+        } else {
+            flags |= UPDATE_VO;
+        }
+    }
+
     if (flags & UPDATE_VO && mpctx->video_out) {
         struct track *track = mpctx->current_track[0][STREAM_VIDEO];
         struct mp_pin *filter_src = mpctx->vo_chain ? mpctx->vo_chain->filter_src : NULL;

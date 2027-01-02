@@ -41,6 +41,7 @@ const struct m_sub_options mp_network_conf = {
         {"cookies", OPT_BOOL(cookies_enabled)},
         {"cookies-file", OPT_STRING(cookies_file), .flags = M_OPT_FILE},
         {"tls-verify", OPT_BOOL(tls_verify)},
+        {"tls-allow-http-downgrade", OPT_BOOL(tls_allow_http_downgrade)},
         {"tls-ca-file", OPT_STRING(tls_ca_file), .flags = M_OPT_FILE},
         {"tls-cert-file", OPT_STRING(tls_cert_file), .flags = M_OPT_FILE},
         {"tls-key-file", OPT_STRING(tls_key_file), .flags = M_OPT_FILE},
@@ -53,6 +54,7 @@ const struct m_sub_options mp_network_conf = {
     .defaults = &(const struct mp_network_opts){
         .default_useragent = "libmpv",
         .timeout = 60,
+        .tls_allow_http_downgrade = true,
 #if HAVE_LIBCURL || LIBAVFORMAT_VERSION_MAJOR >= 63
         .tls_verify = true,
 #endif

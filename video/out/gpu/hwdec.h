@@ -71,6 +71,10 @@ struct ra_hwdec_mapper {
     // The common code won't mess with these, so you can e.g. set them in the
     // .init() callback.
     struct ra_tex *tex[4];
+
+    // If set by a mapper, forces the caller to destroy and recreate the mapper
+    // on the next frame (e.g. to switch output format/mode on fallback).
+    bool needs_reinit;
 };
 
 // This can be used to map frames of a specific hw format as GL textures.

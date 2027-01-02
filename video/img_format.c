@@ -79,6 +79,20 @@ static const struct mp_imgfmt_entry mp_imgfmt_list[] = {
             .comps = { {0, 0, 16}, {0}, {0}, {1, 0, 16} },
         },
     },
+    [IMGFMT_VYU8 - IMGFMT_CUST_BASE] = {
+        .name = "vyu8",
+        .desc = {
+            .flags = MP_IMGFLAG_COLOR_YUV,
+            .comps = { {0, 8, 8}, {0, 16, 8}, {0, 0, 8} },
+        },
+    },
+    [IMGFMT_VYU10 - IMGFMT_CUST_BASE] = {
+        .name = "vyu10",
+        .desc = {
+            .flags = MP_IMGFLAG_COLOR_YUV,
+            .comps = { {0, 10, 10}, {0, 20, 10}, {0, 0, 10} },
+        },
+    },
     [IMGFMT_Y1 - IMGFMT_CUST_BASE] = {
         .name = "y1",
         .desc = {

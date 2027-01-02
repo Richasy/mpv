@@ -192,7 +192,6 @@ sources = files(
     'player/translation.c',
     'player/video.c',
     'player/whisper.c',
-    'player/whisper_translate.c',
 
     ## clipboard
     'player/clipboard/clipboard.c',
@@ -564,6 +563,7 @@ if features['win32-desktop']
     endif
     sources += files('input/ipc-win.c',
                      'player/clipboard/clipboard-win.c',
+                     'player/whisper_translate.c',
                      'osdep/language-win.c',
                      'osdep/terminal-win.c',
                      'osdep/w32_register.c',
@@ -572,6 +572,8 @@ if features['win32-desktop']
                      'video/out/win32/droptarget.c',
                      'video/out/win32/menu.c')
     main_fn_source = files('osdep/main-fn-win.c')
+else
+    sources += files('player/whisper_translate_stub.c')
 endif
 
 if not posix and not features['win32-desktop']
@@ -1449,6 +1451,9 @@ features += {'android-media-ndk': android_media_ndk.allowed()}
 if features['android-media-ndk']
     # header only, library is dynamically loaded
     sources += files('video/out/hwdec/hwdec_aimagereader.c')
+    if features['vulkan']
+        sources += files('video/out/hwdec/hwdec_aimagereader_vk.c')
+    endif
 endif
 
 d3d_hwaccel = get_option('d3d-hwaccel').require(
@@ -1951,11 +1956,16 @@ major = client_h_define.split('|')[0].split('<<')[0].strip('() ')
 minor = client_h_define.split('|')[1].strip('() ')
 client_api_version = major + '.' + minor + '.0'
 
+libmpv_kwargs = {}
+if not features['android']
+    libmpv_kwargs += {'version': client_api_version}
+endif
 libmpv = library('mpv', sources, dependencies: dependencies, gnu_symbol_visibility: 'hidden',
                  include_directories: incdir_public, name_prefix: 'lib',
                  link_args: cc.get_supported_link_arguments(['-Wl,-Bsymbolic']),
-                 version: client_api_version, install: get_option('libmpv'),
-                 build_by_default: get_option('libmpv'))
+                 install: get_option('libmpv'),
+                 build_by_default: get_option('libmpv'),
+                 kwargs: libmpv_kwargs)
 
 
 if get_option('libmpv')

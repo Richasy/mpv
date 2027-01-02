@@ -25,6 +25,9 @@
 #if HAVE_COCOA
 #define VK_USE_PLATFORM_METAL_EXT
 #endif
+#if HAVE_ANDROID
+#define VK_USE_PLATFORM_ANDROID_KHR
+#endif
 
 #include <libplacebo/vulkan.h>
 

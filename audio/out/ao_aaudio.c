@@ -22,6 +22,7 @@
 #include <assert.h>
 #include <dlfcn.h>
 #include <stdint.h>
+#include <time.h>
 
 #include <aaudio/AAudio.h>
 #include <android/api-level.h>
@@ -34,6 +35,13 @@
 #include "options/m_option.h"
 #include "osdep/timer.h"
 
+// Maximum age or presentation-position stall before treating an AAudio
+// timestamp as frozen (e.g. AudioFlinger HAL standby while muted) and falling
+// back to FIFO occupancy plus the last measured downstream HAL latency.
+#define AAUDIO_MAX_TIMESTAMP_AGE_NS  MP_TIME_S_TO_NS(1)
+#define AAUDIO_MAX_HW_DELAY_NS       MP_TIME_S_TO_NS(2)
+#define AAUDIO_STATE_TIMEOUT_NS      MP_TIME_S_TO_NS(2)
+
 struct priv {
     AAudioStream *stream;
 
@@ -44,6 +52,18 @@ struct priv {
 
     int64_t presented;
     int64_t discarded;
+    int64_t flush_cand_total;
+    int64_t flush_cand_fifo;
+    int64_t start_time_mono;
+    int64_t downstream_latency_ns;
+    int64_t last_ts_presented;
+    int64_t last_ts_present_time;
+    int64_t last_ts_advance_mono;
+    bool has_presented;
+    bool flushed;
+    bool discarded_resolved;
+    bool ts_baseline_valid;
+    bool ts_advancing;
 
     int device_api;
     void *lib_handle;
@@ -225,28 +245,135 @@ static void error_callback(AAudioStream *stream, void *context, aaudio_result_t 
     ao_request_reload(ao);
 }
 
+static int64_t get_monotonic_ns(void)
+{
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return MP_TIME_S_TO_NS(ts.tv_sec) + ts.tv_nsec;
+}
+
+static int64_t frames_to_ns(int64_t frames, int samplerate)
+{
+    int64_t sec = frames / samplerate;
+    int64_t rem = frames % samplerate;
+    return MP_TIME_S_TO_NS(sec) + MP_TIME_S_TO_NS(rem) / samplerate;
+}
+
 static aaudio_data_callback_result_t data_callback(AAudioStream *stream, void *context,
                                                    void *data, int32_t nframes)
 {
     struct ao *ao = context;
     struct priv *p = ao->priv;
 
-    aaudio_result_t result;
-    int64_t presented, present_time;
+    int64_t now_mp = mp_time_ns();
+    int64_t now_mono = get_monotonic_ns();
     int64_t written = p->AAudioStream_getFramesWritten(stream);
+    int64_t read = p->AAudioStream_getFramesRead(stream);
+    int64_t fifo_frames = MPCLAMP(written - read, 0, (int64_t)ao->device_buffer);
+    int64_t fifo_delay_ns = frames_to_ns(fifo_frames, ao->samplerate);
 
-    if ((result = p->AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &presented, &present_time)) < 0) {
+    int64_t queued_delay_ns = fifo_delay_ns + p->downstream_latency_ns;
+
+    int64_t presented = 0;
+    int64_t present_time = 0;
+    aaudio_result_t result = p->AAudioStream_getTimestamp(
+        stream, CLOCK_MONOTONIC, &presented, &present_time);
+
+    if (result == AAUDIO_OK && present_time > 0) {
+        if (!p->ts_baseline_valid) {
+            p->last_ts_presented = presented;
+            p->last_ts_present_time = present_time;
+            p->last_ts_advance_mono = now_mono;
+            p->ts_baseline_valid = true;
+            p->ts_advancing = false;
+        } else if (presented < p->last_ts_presented) {
+            // Discontinuity (counter reset or wrap); re-establish baseline and drop stale HAL estimate.
+            p->last_ts_presented = presented;
+            p->last_ts_present_time = present_time;
+            p->last_ts_advance_mono = now_mono;
+            p->ts_advancing = false;
+            p->downstream_latency_ns = 0;
+            p->flush_cand_total = 0;
+            p->flush_cand_fifo = 0;
+            p->discarded_resolved = false;
+        } else if (presented == p->last_ts_presented && present_time > p->last_ts_present_time) {
+            p->ts_advancing = false;
+            MP_TRACE(ao, "Ignoring frozen AAudio frame position (%" PRId64 ")\n", presented);
+        } else {
+            if (presented > p->last_ts_presented) {
+                p->last_ts_presented = presented;
+                p->last_ts_present_time = present_time;
+                p->last_ts_advance_mono = now_mono;
+                p->ts_advancing = true;
+            }
+
+            int64_t age_ns = now_mono - present_time;
+            int64_t stall_ns = now_mono - p->last_ts_advance_mono;
+            bool fresh = p->ts_advancing &&
+                         present_time >= p->start_time_mono &&
+                         age_ns >= -MP_TIME_MS_TO_NS(50) &&
+                         age_ns <= AAUDIO_MAX_TIMESTAMP_AGE_NS &&
+                         stall_ns <= AAUDIO_MAX_TIMESTAMP_AGE_NS;
+
+            if (fresh) {
+                if (!p->discarded_resolved) {
+                    int64_t expected_delay_ns = fifo_delay_ns + p->downstream_latency_ns;
+                    int64_t min_delay_ns = MPMAX(0, fifo_delay_ns - MP_TIME_MS_TO_NS(10));
+                    int64_t candidates[4] = {
+                        p->flush_cand_total,
+                        p->flush_cand_fifo,
+                        p->discarded,
+                        0,
+                    };
+                    bool found = false;
+                    int64_t best_discarded = 0;
+                    int64_t best_err_ns = INT64_MAX;
+                    for (int i = 0; i < 4; i++) {
+                        int64_t cand = candidates[i];
+                        int64_t cand_delay_ns = (present_time - now_mono) +
+                            frames_to_ns(written - (presented + cand), ao->samplerate);
+                        if (cand_delay_ns < min_delay_ns || cand_delay_ns > AAUDIO_MAX_HW_DELAY_NS) {
+                            continue;
+                        }
+                        int64_t diff_ns = cand_delay_ns - expected_delay_ns;
+                        int64_t err_ns = diff_ns < 0 ? -diff_ns : diff_ns;
+                        if (!found || err_ns < best_err_ns) {
+                            found = true;
+                            best_err_ns = err_ns;
+                            best_discarded = cand;
+                        }
+                    }
+                    if (found) {
+                        p->discarded = best_discarded;
+                        p->discarded_resolved = true;
+                    }
+                }
+
+                if (p->discarded_resolved) {
+                    int64_t ts_delay_ns = (present_time - now_mono) +
+                        frames_to_ns(written - (presented + p->discarded), ao->samplerate);
+                    if (ts_delay_ns >= 0 && ts_delay_ns <= AAUDIO_MAX_HW_DELAY_NS) {
+                        queued_delay_ns = ts_delay_ns;
+                        p->presented = presented;
+                        p->has_presented = true;
+                        p->downstream_latency_ns = MPCLAMP(ts_delay_ns - fifo_delay_ns,
+                                                           0, AAUDIO_MAX_HW_DELAY_NS);
+                    } else {
+                        MP_TRACE(ao, "Ignoring out-of-range AAudio timestamp delay: %.3f ms\n",
+                                 MP_TIME_NS_TO_MS(ts_delay_ns));
+                    }
+                }
+            } else if (p->ts_advancing) {
+                MP_TRACE(ao, "Ignoring stale AAudio timestamp (age=%.1f ms, stall=%.1f ms)\n",
+                         MP_TIME_NS_TO_MS(age_ns), MP_TIME_NS_TO_MS(stall_ns));
+            }
+        }
+    } else if (result < 0) {
         MP_TRACE(ao, "AAudioStream_getTimestamp() returned %s\n",
                  p->AAudio_convertResultToText(result));
-        presented = p->presented;
-    } else {
-        p->presented = presented;
     }
 
-    int64_t end_time = mp_time_ns();
-    end_time += MP_TIME_S_TO_NS(nframes) / ao->samplerate;
-    end_time += MP_TIME_S_TO_NS(written - (presented + p->discarded)) / ao->samplerate;
-
+    int64_t end_time = now_mp + frames_to_ns(nframes, ao->samplerate) + queued_delay_ns;
     ao_read_data(ao, &data, nframes, end_time, NULL, true, true);
 
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
@@ -397,7 +524,18 @@ static void start(struct ao *ao)
     struct priv *p = ao->priv;
 
     aaudio_result_t result;
-    p->discarded = p->AAudioStream_getFramesWritten(p->stream) - p->presented;
+    p->start_time_mono = get_monotonic_ns();
+    if (p->flushed) {
+        p->discarded_resolved = false;
+        p->flushed = false;
+    } else {
+        p->discarded_resolved = true;
+    }
+    p->ts_baseline_valid = false;
+    p->ts_advancing = false;
+    p->last_ts_presented = 0;
+    p->last_ts_present_time = 0;
+    p->last_ts_advance_mono = p->start_time_mono;
 
     if ((result = p->AAudioStream_requestStart(p->stream)) < 0) {
         MP_ERR(ao, "AAudioStream_requestStart() returned %s\n",
@@ -410,6 +548,15 @@ static bool set_pause(struct ao *ao, bool paused)
 {
     struct priv *p = ao->priv;
 
+    if (!paused) {
+        p->start_time_mono = get_monotonic_ns();
+        p->ts_baseline_valid = false;
+        p->ts_advancing = false;
+        p->last_ts_presented = 0;
+        p->last_ts_present_time = 0;
+        p->last_ts_advance_mono = p->start_time_mono;
+    }
+
     aaudio_result_t result = paused
                     ? p->AAudioStream_requestPause(p->stream)
                     : p->AAudioStream_requestStart(p->stream);
@@ -420,6 +567,18 @@ static bool set_pause(struct ao *ao, bool paused)
                p->AAudio_convertResultToText(result));
         ao_request_reload(ao);
         return false;
+    }
+
+    if (paused) {
+        aaudio_stream_state_t state = AAUDIO_STREAM_STATE_PAUSING;
+        if ((result = p->AAudioStream_waitForStateChange(p->stream,
+                            AAUDIO_STREAM_STATE_PAUSING, &state, AAUDIO_STATE_TIMEOUT_NS)) < 0 ||
+            state != AAUDIO_STREAM_STATE_PAUSED) {
+            MP_ERR(ao, "AAudioStream_waitForStateChange(PAUSING) failed (res=%s, state=%d)\n",
+                   p->AAudio_convertResultToText(result), (int)state);
+            ao_request_reload(ao);
+            return false;
+        }
     }
 
     return true;
@@ -438,11 +597,26 @@ static void reset(struct ao *ao)
         case AAUDIO_STREAM_STATE_PAUSING:
         case AAUDIO_STREAM_STATE_FLUSHING:
             if ((result = p->AAudioStream_waitForStateChange(p->stream,
-                                state, &state, INT64_MAX)) < 0) {
+                                state, &state, AAUDIO_STATE_TIMEOUT_NS)) < 0) {
                 MP_ERR(ao, "AAudioStream_waitForStateChange() returned %s\n",
                        p->AAudio_convertResultToText(result));
                 return ao_request_reload(ao);
             }
+            break;
+        default:
+            break;
+    }
+
+    switch (state) {
+        case AAUDIO_STREAM_STATE_OPEN:
+        case AAUDIO_STREAM_STATE_FLUSHED:
+        case AAUDIO_STREAM_STATE_STOPPED:
+            return;
+        case AAUDIO_STREAM_STATE_CLOSED:
+        case AAUDIO_STREAM_STATE_DISCONNECTED:
+            return ao_request_reload(ao);
+        default:
+            break;
     }
 
     if (state != AAUDIO_STREAM_STATE_PAUSED) {
@@ -453,18 +627,41 @@ static void reset(struct ao *ao)
         }
 
         if ((result = p->AAudioStream_waitForStateChange(p->stream,
-                            AAUDIO_STREAM_STATE_PAUSING, &state, INT64_MAX)) < 0) {
-            MP_ERR(ao, "AAudioStream_waitForStateChange() returned %s\n",
-                   p->AAudio_convertResultToText(result));
+                            AAUDIO_STREAM_STATE_PAUSING, &state, AAUDIO_STATE_TIMEOUT_NS)) < 0 ||
+            state != AAUDIO_STREAM_STATE_PAUSED) {
+            MP_ERR(ao, "AAudioStream_waitForStateChange(PAUSING) failed (res=%s, state=%d)\n",
+                   p->AAudio_convertResultToText(result), (int)state);
             return ao_request_reload(ao);
         }
     }
+
+    int64_t written_pre_flush = p->AAudioStream_getFramesWritten(p->stream);
+    int64_t read_pre_flush = p->AAudioStream_getFramesRead(p->stream);
+    int64_t fifo_flushed = MPMAX(0, written_pre_flush - read_pre_flush);
 
     if ((result = p->AAudioStream_requestFlush(p->stream)) < 0) {
         MP_ERR(ao, "AAudioStream_requestFlush() returned %s\n",
                p->AAudio_convertResultToText(result));
         return ao_request_reload(ao);
     }
+
+    if ((result = p->AAudioStream_waitForStateChange(p->stream,
+                        AAUDIO_STREAM_STATE_FLUSHING, &state, AAUDIO_STATE_TIMEOUT_NS)) < 0 ||
+        state != AAUDIO_STREAM_STATE_FLUSHED) {
+        MP_ERR(ao, "AAudioStream_waitForStateChange(FLUSHING) failed (res=%s, state=%d)\n",
+               p->AAudio_convertResultToText(result), (int)state);
+        return ao_request_reload(ao);
+    }
+
+    int64_t base_fifo = p->discarded_resolved ? p->discarded : p->flush_cand_fifo;
+    p->flush_cand_fifo = base_fifo + fifo_flushed;
+    if (p->has_presented) {
+        int64_t total_unpresented = MPMAX(0, written_pre_flush - (p->presented + p->discarded));
+        p->flush_cand_total = p->discarded + total_unpresented;
+    } else {
+        p->flush_cand_total = p->flush_cand_fifo;
+    }
+    p->flushed = true;
 }
 
 #define OPT_BASE_STRUCT struct priv

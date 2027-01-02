@@ -11,6 +11,10 @@ on:
         description: 'Build ARM64 (Azure publication)'
         type: boolean
         default: false
+      build_android_arm64:
+        description: 'Build Android arm64-v8a (independent publication)'
+        type: boolean
+        default: false
       upload_target:
         description: 'Upload target'
         type: choice
@@ -304,3 +308,152 @@ jobs:
             --connection-string "$AZURE_STORAGE_CONNECTION_STRING" \
             --output none
           echo "Published latest complete Azure native build: x64=$x64_path arm64=$arm64_path ($GITHUB_SHA)"
+
+  build-android:
+    needs: [build]
+    if: >-
+      !cancelled() &&
+      inputs.build_android_arm64 &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: [self-hosted, Linux, X64, mpv-build-wsl-cpc-anran-fhr6h]
+    env:
+      ANDROID_BUILD_ROOT: /home/richasy/android-mpv-build
+      CACHE_SRC_PACKAGES: /home/richasy/programs/src_packages
+      OUTPUT_DIR: /home/richasy/programs/libmpv-android-output
+      MPV_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure PATH includes local bin
+        run: echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Build Android arm64-v8a libmpv
+        env:
+          GIT_AUTHOR_NAME: libmpv CI
+          GIT_AUTHOR_EMAIL: libmpv-ci@localhost
+          GIT_COMMITTER_NAME: libmpv CI
+          GIT_COMMITTER_EMAIL: libmpv-ci@localhost
+        run: |
+          export MPV_SRC="$GITHUB_WORKSPACE"
+          bash ci/build-libmpv-android.sh all
+
+      - name: Package Android artifacts as 7z
+        run: |
+          archive="$OUTPUT_DIR/libmpv-android-arm64-v8a.7z"
+          staging="${archive}.new"
+          rm -f "$staging"
+          cd "$OUTPUT_DIR/arm64-v8a"
+          7z a -t7z -mx=9 "$staging" .
+          mv -f "$staging" "$archive"
+          ls -lh "$archive"
+
+      - name: Upload Android artifacts to GitHub
+        if: inputs.upload_target == 'github' || inputs.upload_target == 'both'
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-android-arm64-v8a
+          path: ${{ env.OUTPUT_DIR }}/libmpv-android-arm64-v8a.7z
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload Android libmpv.so to Azure Blob and publish native/android/latest.json
+        if: inputs.upload_target == 'azure' || inputs.upload_target == 'both'
+        env:
+          AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
+        run: |
+          set -euo pipefail
+          ABI="arm64-v8a"
+          ABI_OUT="$OUTPUT_DIR/$ABI"
+          STABLE_DIR="native/android/$ABI"
+          BUILD_BLOB_DIR="native/android/builds/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/$ABI"
+          for req in libmpv.so build-info.txt; do
+            if [ ! -f "$ABI_OUT/$req" ]; then
+              echo "ERROR: required Android artifact missing: $ABI_OUT/$req"
+              exit 1
+            fi
+          done
+          upload() {
+            local file="$1"
+            local blob_name="$2"
+            local content_type="${3:-}"
+            local attempt delay extra_args=()
+            if [ -n "$content_type" ]; then
+              extra_args+=(--content-type "$content_type")
+            fi
+            for attempt in 1 2 3; do
+              echo "Uploading $(basename "$file") to $blob_name (attempt $attempt/3)..."
+              if az storage blob upload \
+                --container-name rodel-player-deps \
+                --name "$blob_name" \
+                --file "$file" \
+                --overwrite \
+                "${extra_args[@]}" \
+                --connection-string "$AZURE_STORAGE_CONNECTION_STRING"; then
+                echo "Uploaded: $blob_name"
+                return 0
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "::error::Failed to upload $blob_name after 3 attempts."
+                return 1
+              fi
+              delay=$((attempt * 30))
+              echo "::warning::Upload failed; retrying in ${delay}s."
+              sleep "$delay"
+            done
+          }
+          for name in libmpv.so build-info.txt; do
+            upload "$ABI_OUT/$name" "$BUILD_BLOB_DIR/$name"
+            upload "$ABI_OUT/$name" "$STABLE_DIR/$name"
+          done
+          marker=$(mktemp)
+          trap 'rm -f "$marker"' EXIT
+          python3 - "$ABI_OUT" "$BUILD_BLOB_DIR" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$marker" <<'PY'
+          import hashlib, json, pathlib, sys
+          abi_out = pathlib.Path(sys.argv[1])
+          build_dir = sys.argv[2]
+          mpv_commit = sys.argv[3]
+          run_id = sys.argv[4]
+          attempt = int(sys.argv[5])
+          out_path = pathlib.Path(sys.argv[6])
+          info = {}
+          for line in (abi_out / "build-info.txt").read_text(encoding="utf-8").splitlines():
+              k, sep, v = line.partition("=")
+              if sep:
+                  info[k.strip()] = v.strip()
+          if info.get("mpv_commit") != mpv_commit:
+              raise SystemExit(f"Provenance mismatch: {info.get('mpv_commit')} != {mpv_commit}")
+          files = {}
+          for name in ("libmpv.so", "build-info.txt"):
+              p = abi_out / name
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              files[name] = {"size": p.stat().st_size, "sha256": h.hexdigest()}
+          doc = {
+              "schemaVersion": 1,
+              "mpvCommit": mpv_commit,
+              "ffmpegCommit": info.get("ffmpeg_commit", ""),
+              "libplaceboCommit": info.get("libplacebo_commit", ""),
+              "runId": str(run_id),
+              "runAttempt": attempt,
+              "apiLevel": int(info.get("api_level", "35")),
+              "pageSizeBytes": int(info.get("page_size_bytes", "16384")),
+              "buildPaths": {"arm64-v8a": build_dir},
+              "files": {"arm64-v8a": files},
+          }
+          out_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+          PY
+          upload "$marker" "native/android/latest.json" "application/json"
+          echo "Published latest Android Azure native build: $BUILD_BLOB_DIR ($GITHUB_SHA)"
+
+      - name: Upload Android build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-android-arm64-v8a
+          path: |
+            ${{ env.ANDROID_BUILD_ROOT }}/work/arm64-v8a/mpv/meson-logs/*.txt
+            ${{ env.ANDROID_BUILD_ROOT }}/work/arm64-v8a/libplacebo/meson-logs/*.txt
+            ${{ env.ANDROID_BUILD_ROOT }}/work/arm64-v8a/ffmpeg/ffbuild/config.log
+          retention-days: 7

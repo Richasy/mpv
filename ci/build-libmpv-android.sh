@@ -453,7 +453,7 @@ EOF
     if ! stamp_done openssl; then
         seed_src openssl openssl "https://github.com/openssl/openssl.git" "master"
         local bdir="$WORK_DIR/openssl"
-        rm -rf "$bdir" && mkdir -p "$bdir"
+        rm -rf "$bdir" && mkdir -p "$bdir/apps/include" "$SRC_DIR/openssl/apps/include"
         (
             cd "$bdir"
             export ANDROID_NDK_ROOT="$NDK_DIR"
